@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 480" width="1200" height="480">
+<rect x="0" y="0" width="1200" height="480" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">从 96 GB 到 16 GB 显存，SGLang 分三级把权重往主机与磁盘外移</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">RadixArk NVFP4（总 43.64 GiB = GPU 主干 24.57 GiB + FP8 PLE 19.07 GiB）的三档放置</text>
+<rect x="40" y="128" width="1120" height="88" rx="12" fill="#F0FBEF" stroke="#8EE085" stroke-width="1.5" data-role="layer"/>
+<text x="60" y="168.8" font-size="18" fill="#2EA121" font-weight="bold">96 GB 级</text>
+<text x="60" y="190.2" font-size="12" fill="#646A73">PRO 6000</text>
+<rect x="181.8" y="144" width="475.1" height="56" rx="8" fill="#FFFFFF" stroke="#8EE085" stroke-width="1" data-role="layer-chip"/>
+<text x="419.4" y="167" font-size="14" fill="#1F2329" text-anchor="middle">--no-ple-offload-embedding</text>
+<text x="419.4" y="187" font-size="12" fill="#646A73" text-anchor="middle">专家 + PLE 全留 GPU (43.64 GiB)</text>
+<rect x="668.9" y="144" width="475.1" height="56" rx="8" fill="#FFFFFF" stroke="#8EE085" stroke-width="1" data-role="layer-chip"/>
+<text x="906.5" y="167" font-size="14" fill="#1F2329" text-anchor="middle">余量 ＞40 GiB</text>
+<text x="906.5" y="187" font-size="12" fill="#646A73" text-anchor="middle">支持 DFlash2 + 全量 RadixCache</text>
+<rect x="40" y="228" width="1120" height="88" rx="12" fill="#F0F4FF" stroke="#82A7FC" stroke-width="1.5" data-role="layer"/>
+<text x="60" y="268.8" font-size="18" fill="#245BDB" font-weight="bold">32 GB 级</text>
+<text x="60" y="290.2" font-size="12" fill="#646A73">RTX 5090</text>
+<rect x="181.8" y="244" width="475.1" height="56" rx="8" fill="#E1EAFF" stroke="#3370FF" stroke-width="2" data-role="layer-chip"/>
+<text x="419.4" y="267" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">--ple-offload-embedding</text>
+<text x="419.4" y="287" font-size="12" fill="#646A73" text-anchor="middle">256 专家全留 GPU (24.57 GiB)</text>
+<rect x="668.9" y="244" width="475.1" height="56" rx="8" fill="#FFFFFF" stroke="#82A7FC" stroke-width="1" data-role="layer-chip"/>
+<text x="906.5" y="267" font-size="14" fill="#1F2329" text-anchor="middle">主机 RAM ＞=25 GiB</text>
+<text x="906.5" y="287" font-size="12" fill="#646A73" text-anchor="middle">MTP 关 RadixCache 限 c=4</text>
+<rect x="40" y="328" width="1120" height="88" rx="12" fill="#FFF5EB" stroke="#FFBA6B" stroke-width="1.5" data-role="layer"/>
+<text x="60" y="368.8" font-size="18" fill="#D46B08" font-weight="bold">16 GB 级</text>
+<text x="60" y="390.2" font-size="12" fill="#646A73">实验性分页</text>
+<rect x="181.8" y="344" width="475.1" height="56" rx="8" fill="#FFF1E0" stroke="#FF8800" stroke-width="2" data-role="layer-chip"/>
+<text x="419.4" y="367" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">每层 32/256 专家常驻 GPU</text>
+<text x="419.4" y="387" font-size="12" fill="#646A73" text-anchor="middle">显存 12.25 GiB · 98-99 tok/s</text>
+<rect x="668.9" y="344" width="475.1" height="56" rx="8" fill="#FFFFFF" stroke="#FFBA6B" stroke-width="1" data-role="layer-chip"/>
+<text x="906.5" y="367" font-size="14" fill="#1F2329" text-anchor="middle">专家后端 24 GiB + PLE</text>
+<text x="906.5" y="387" font-size="12" fill="#646A73" text-anchor="middle">容器内存实测 60.87 GiB</text>
+<text x="40" y="456" font-size="12" fill="#646A73" data-role="source">来源：SGLang Cookbook Qwen4-35B-A3B.mdx §2.5 / §2.6 / §2.8</text>
+</svg>

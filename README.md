@@ -14,8 +14,8 @@
 
 ## 版本基线
 
-- SGLang 主干提交 `8fabf5e`（2026-10-28），发行版 `v0.5.22`（2026-10-19）
-- 官方镜像 `lmsysorg/sglang:latest`，CUDA 13 环境
+- **01–25 章历史基线**：SGLang 主干提交 `8fabf5e`（2026-10-28），发行版 `v0.5.22`（2026-10-19）；源码链接与行号按该基线锁定
+- **第 26 章及后续新基线**：SGLang 主干提交 `13e05b5`（2026-12-11），发行版 `v1.0.0`；Qwen4-35B-A3B 建议使用官方镜像 `lmsysorg/sglang:qwen4`（CUDA 13 环境）
 - CPU 练习只依赖 Python 3.10 及以上和 numpy
 
 ## 文件命名约定
@@ -57,6 +57,7 @@
 | `23-qwen32b-deploy/` | SGL-23 Qwen3-32B 部署 | plan.py 按卡型选精度和卡数、复算默认 mem-fraction 和 KV 容量并给启动命令，含 Qwen3.8-27B 状态槽配比；smoke.py、bench.sh |
 | `24-qwen-hybrid-deploy/` | SGL-24 Qwen3.8-27B 混合 GDN 部署 | plan.py 算 Qwen3.8-27B / Qwen3.5-35B-A3B 的 TP 头整除、GDN 状态槽 + 全注意力 KV 双账容量和 MoE EP 专家分配；17 个单测 |
 | `25-embedding-rerank/` | SGL-25 Embedding 与 Rerank 服务 | `--is-embedding` 什么时候必须加、Qwen3-Reranker 为什么不能加、`--prefill-only-disable-kv-cache`、rerank 算力账、截维；起服、压测和客户端 |
+| `26-qwen4-35b-a3b-deploy/` | SGL-26 Qwen4-35B-A3B 部署 | plan.py 拆 GPU 主干与 PLE n-gram 表、按 BF16 主 KV + FP8 Indexer（page_size=64）+ BF16 GDN 状态算双池配比，生成 H200 / PRO 6000 / DGX Spark / RTX 5090 启动命令（含 NEXTN 与 DFlash2）；smoke.py、bench.sh |
 
 目录会随章节发布逐个填满，还没发布的章节目录里只有一份 README 写明计划。
 

@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 493" width="1200" height="493">
+<rect x="0" y="0" width="1200" height="493" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">SGLang 与 vLLM 跑 Qwen4-35B-A3B 的四处关键分叉</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">2026-12-11 主干默认策略对比；没有绝对胜者，取决于显存还是吞吐优先</text>
+<rect x="40" y="128" width="548" height="301" rx="12" fill="#FFFFFF" stroke="#C9CDD4" stroke-width="1.5" data-role="card"/>
+<rect x="52" y="127" width="524" height="3" rx="1.5" fill="#BBBFC4" data-role="colorline"/>
+<rect x="429.6" y="148" width="138.4" height="24" rx="12" fill="#F5F6F7" stroke="#DEE0E3" stroke-width="1" data-role="pill"/>
+<text x="498.8" y="164.2" font-size="12" fill="#646A73" text-anchor="middle" data-role="pill">消费卡 + 高并发吞吐</text>
+<circle cx="71" cy="157" r="11" fill="#FFFFFF" stroke="#BBBFC4" stroke-width="2" data-role="card-id"/>
+<text x="71" y="162" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">①</text>
+<text x="90" y="168.5" font-size="20" fill="#646A73" font-weight="bold" data-role="card-title">SGLang</text>
+<text x="90" y="191.6" font-size="13" fill="#646A73">v1.0.0+ / sglang:qwen4</text>
+<line x1="60" y1="213" x2="568" y2="213" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="247" font-size="14" fill="#646A73">主 KV</text>
+<text x="568" y="247" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">BF16 (20 KiB/tok)</text>
+<line x1="60" y1="261" x2="568" y2="261" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="285" font-size="14" fill="#646A73">Indexer</text>
+<text x="568" y="285" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">FP8, 强制 page=64</text>
+<line x1="60" y1="299" x2="568" y2="299" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="323" font-size="14" fill="#646A73">GDN 状态</text>
+<rect x="368.9" y="308" width="199.1" height="24" rx="8" fill="#F0FBEF" stroke="#8EE085" stroke-width="1" data-role="value-chip"/>
+<text x="560" y="323" font-size="14" fill="#2EA121" font-weight="bold" text-anchor="end">BF16 (31.55 MiB/槽)</text>
+<line x1="60" y1="337" x2="568" y2="337" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="361" font-size="14" fill="#646A73">PLE 放置</text>
+<text x="568" y="361" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">BF16 卸 / FP8+NVFP4 可控</text>
+<line x1="60" y1="375" x2="568" y2="375" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="399" font-size="14" fill="#646A73">投机解码</text>
+<rect x="330.3" y="384" width="237.7" height="24" rx="8" fill="#F0F4FF" stroke="#82A7FC" stroke-width="1" data-role="value-chip"/>
+<text x="560" y="399" font-size="14" fill="#245BDB" font-weight="bold" text-anchor="end">NEXTN 3/1/4 或 DFlash2</text>
+<rect x="612" y="128" width="548" height="301" rx="12" fill="#FFFFFF" stroke="#C9CDD4" stroke-width="1.5" data-role="card"/>
+<rect x="1015.4" y="148" width="124.6" height="24" rx="12" fill="#F5F6F7" stroke="#DEE0E3" stroke-width="1" data-role="pill"/>
+<text x="1077.7" y="164.2" font-size="12" fill="#646A73" text-anchor="middle" data-role="pill">单卡 1M 长上下文</text>
+<circle cx="643" cy="157" r="11" fill="#FFFFFF" stroke="#BBBFC4" stroke-width="2" data-role="card-id"/>
+<text x="643" y="162" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">②</text>
+<text x="662" y="168.5" font-size="20" fill="#646A73" font-weight="bold" data-role="card-title">vLLM</text>
+<text x="662" y="191.6" font-size="13" fill="#646A73">0.36 nightly / vllm:qwen4</text>
+<line x1="632" y1="213" x2="1140" y2="213" stroke="#EFF0F1" stroke-width="1"/>
+<text x="632" y="247" font-size="14" fill="#646A73">主 KV</text>
+<rect x="921.8" y="232" width="218.2" height="24" rx="8" fill="#F0FBEF" stroke="#8EE085" stroke-width="1" data-role="value-chip"/>
+<text x="1132" y="247" font-size="14" fill="#2EA121" font-weight="bold" text-anchor="end">原生 NVFP4 (5.625 KiB)</text>
+<line x1="632" y1="261" x2="1140" y2="261" stroke="#EFF0F1" stroke-width="1"/>
+<text x="632" y="285" font-size="14" fill="#646A73">Indexer</text>
+<text x="1140" y="285" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">FP8 (320 B/tok)</text>
+<line x1="632" y1="299" x2="1140" y2="299" stroke="#EFF0F1" stroke-width="1"/>
+<text x="632" y="323" font-size="14" fill="#646A73">GDN 状态</text>
+<text x="1140" y="323" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">FP32 (61.55 MiB/槽)</text>
+<line x1="632" y1="337" x2="1140" y2="337" stroke="#EFF0F1" stroke-width="1"/>
+<text x="632" y="361" font-size="14" fill="#646A73">PLE 放置</text>
+<text x="1140" y="361" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">默认全卸 pinned RAM</text>
+<line x1="632" y1="375" x2="1140" y2="375" stroke="#EFF0F1" stroke-width="1"/>
+<text x="632" y="399" font-size="14" fill="#646A73">投机解码</text>
+<text x="1140" y="399" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">MTP k=3 + IndexShare</text>
+<text x="40" y="469" font-size="12" fill="#646A73" data-role="source">来源：SGLang 13e05b5 (qwen4_exp.py) 与 vLLM 6f7845a (recipes)</text>
+</svg>

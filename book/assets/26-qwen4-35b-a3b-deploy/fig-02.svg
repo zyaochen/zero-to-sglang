@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420">
+<rect x="0" y="0" width="1200" height="420" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="24" fill="#1F2329" font-weight="bold" data-role="title">NVFP4 把 PLE 卸到主机后，RTX 5090 峰值显存 27.72 GiB 跑出 248.74 tok/s</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">SGLang Cookbook 实测（8K 进 1K 出、NEXTN 3/1/4、Triton GDN、c=1）；对比端到端吞吐</text>
+<text x="366.8" y="193.3" font-size="14" fill="#1F2329" text-anchor="end">PRO 6000 (PLE 在主机 · VRAM 27.86 GiB)</text>
+<rect x="380.8" y="174.4" width="779.2" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="380.8" y="174.4" width="434.8" height="28" rx="4" fill="#BBBFC4" data-role="bar"/>
+<text x="823.6" y="192.9" font-size="13" fill="#646A73">199.75 tok/s</text>
+<text x="913.9" y="192.9" font-size="13" fill="#646A73">· accept 3.37</text>
+<text x="366.8" y="235.3" font-size="14" fill="#1F2329" text-anchor="end">PRO 6000 (PLE 在 GPU · VRAM 46.89 GiB)</text>
+<rect x="380.8" y="216.4" width="779.2" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="380.8" y="216.4" width="444.4" height="28" rx="4" fill="#3370FF" data-role="bar"/>
+<text x="833.3" y="234.9" font-size="13" fill="#245BDB" font-weight="bold">204.17 tok/s</text>
+<text x="946.2" y="234.9" font-size="13" fill="#646A73">· accept 3.49</text>
+<text x="366.8" y="277.3" font-size="14" fill="#1F2329" text-anchor="end">RTX 5090 32G (PLE 在主机 · VRAM 27.72 GiB)</text>
+<rect x="380.8" y="258.4" width="779.2" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="380.8" y="258.4" width="541.5" height="28" rx="4" fill="#34C724" data-role="bar"/>
+<text x="930.3" y="276.9" font-size="13" fill="#2EA121" font-weight="bold">248.74 tok/s</text>
+<text x="1043.3" y="276.9" font-size="13" fill="#646A73">· TPOT 2.25 ms</text>
+<text x="40" y="396" font-size="12" fill="#646A73" data-role="source">来源：SGLang Cookbook Qwen4-35B-A3B.mdx §2.7</text>
+</svg>
