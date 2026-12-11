@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420">
+<rect x="0" y="0" width="1200" height="420" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="26" fill="#1F2329" font-weight="bold" data-role="title">PRO 6000 上 NVFP4 加 DFlash2（Marlin）在 c=32 跑到 1,757.2 tok/s</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">SGLang Cookbook ShareGPT 实测（temp=0.6、PLE 留 GPU、Marlin W4A16 路由专家）</text>
+<text x="126" y="193.3" font-size="14" fill="#1F2329" text-anchor="end">并发 c=1</text>
+<rect x="140" y="174.4" width="1020" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="140" y="174.4" width="146.6" height="28" rx="4" fill="#3370FF" data-role="bar"/>
+<text x="294.6" y="192.9" font-size="13" fill="#245BDB" font-weight="bold">320.3 tok/s</text>
+<text x="397.7" y="192.9" font-size="13" fill="#646A73">· 单流高响应</text>
+<text x="126" y="235.3" font-size="14" fill="#1F2329" text-anchor="end">并发 c=8</text>
+<rect x="140" y="216.4" width="1020" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="140" y="216.4" width="534.5" height="28" rx="4" fill="#3370FF" data-role="bar"/>
+<text x="682.5" y="234.9" font-size="13" fill="#245BDB" font-weight="bold">1167.8 tok/s</text>
+<text x="795.5" y="234.9" font-size="13" fill="#646A73">· 3.65x 扩展</text>
+<text x="126" y="277.3" font-size="14" fill="#1F2329" text-anchor="end">并发 c=32</text>
+<rect x="140" y="258.4" width="1020" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="140" y="258.4" width="804.3" height="28" rx="4" fill="#34C724" data-role="bar"/>
+<text x="952.3" y="276.9" font-size="13" fill="#2EA121" font-weight="bold">1757.2 tok/s</text>
+<text x="1065.2" y="276.9" font-size="13" fill="#646A73">· 5.49x 扩展</text>
+<text x="40" y="396" font-size="12" fill="#646A73" data-role="source">来源：SGLang Cookbook Qwen4-35B-A3B.mdx §2.5</text>
+</svg>

@@ -1,10 +1,10 @@
 # Zero To SGLang
 
-> 本目录是「从 0 开始 SGLang」系列文档的 Markdown 版，共 25 章，由飞书原文转换，正文与原文一致，画板导出为图片放在 `assets/`。配套代码在仓库根目录，每章一个目录。
+> 本目录是「从 0 开始 SGLang」系列文档的 Markdown 版，共 26 章（01–25 章由飞书原文转换，第 26 章起在 GitHub 增量更新），画板导出为图片放在 `assets/`。配套代码在仓库根目录，每章一个目录。
 
-> 🎯 **遇到的问题**：这套手册想把 SGLang 从“能启动”学到“能改内核、能扛线上流量”。本篇是 25 章的入口和路线图，列出每章读完交付什么、练习代码放在哪。
+> 🎯 **遇到的问题**：这套手册想把 SGLang 从“能启动”学到“能改内核、能扛线上流量”。本篇是 26 章的入口和路线图，列出每章读完交付什么、练习代码放在哪。
 >
-> **怎么读**：先看导读和路线图，再到第 3 章按岗位挑一条主线。每读完一章，跑通对应目录的练习，再用第 5 章的验收题自测，其余章节当查阅手册。文中版本、价格和基准分数核对于 2026 年 10 月 28 日。
+> **怎么读**：先看导读和路线图，再到第 3 章按岗位挑一条主线。每读完一章，跑通对应目录的练习，再用第 5 章的验收题自测，其余章节当查阅手册。01–25 章版本、价格和基准分数核对于 2026 年 10 月 28 日；第 26 章核对于 2026 年 12 月 11 日。
 >
 > **代码**：[zero-to-sglang](../README.md)，每章一个目录。CPU 模拟器和 GPU 脚本分开放，没有 GPU 也能做完大部分内核章节的练习。
 
@@ -52,7 +52,7 @@ SGLang 的论文把它定义成一门前端语言加一个运行时。前端提�
 - **L1 跑起来（约一周，01 至 03）**：部署一个模型，用 OpenAI 兼容接口打通请求。算出一张卡的权重、KV 和激活各占多少。交一份写清负载、并发和版本的压测报告。
 - **L2 读懂内核（三到四周，04 至 10）**：沿一条请求的路径读完 tokenizer、scheduler、detokenizer 三个进程；把调度循环、chunked prefill、内存池、基数树、overlap 与 CUDA Graph、注意力后端逐个拆开。这一级的练习大多在 CPU 上做，用模拟器复现主干的关键数据结构。
 - **L3 规模化（三到四周，11 至 16）**：多卡并行、量化、投机解码、分层缓存、PD 分离、结构化输出与 LoRA。每章回答同一个问题：这项技术在什么负载下值得开，代价落在哪里。
-- **L4 生产与贡献（持续，17 至 25）**：参数调优手册、可观测与 profiling、集群路由与 RL rollout、42 天主干前沿复盘、DeepSeek 开源对 SGLang 的影响，DeepSeek-V4.1-Flash 从消费级显卡到 H20 的部署实战，Qwen3-32B 从单卡到两卡的部署和迁到 Qwen3.8-27B 的配比，以及 Qwen3.8-27B 混合 GDN 视觉模型按状态槽和 KV 两本账部署，以及 embedding 与 rerank 这类只有 prefill 的服务怎么配。这一级没有终点，章节会随上游版本更新。
+- **L4 生产与贡献（持续，17 至 26）**：参数调优手册、可观测与 profiling、集群路由与 RL rollout、42 天主干前沿复盘、DeepSeek 开源对 SGLang 的影响，DeepSeek-V4.1-Flash 从消费级显卡到 H20 的部署实战，Qwen3-32B 从单卡到两卡的部署和迁到 Qwen3.8-27B 的配比，Qwen3.8-27B 混合 GDN 视觉模型按状态槽和 KV 两本账部署，embedding 与 rerank 这类只有 prefill 的服务怎么配，以及 Qwen4-35B-A3B 的 NVFP4、PLE 放置与 DFlash2 投机部署。这一级没有终点，章节会随上游版本更新。
 
 ## 1.3 章节落在架构上的位置
 
@@ -76,7 +76,7 @@ SGLang Runtime（SRT）把一次推理拆到三个进程里：HTTP 服务与 Tok
 
 ## 1.5 版本基线
 
-源码以 sgl-project/sglang 主干提交 8fabf5e（2026 年 10 月 28 日）为准，发行版对照 v0.5.22（2026 年 10 月 19 日）[[22]](https://github.com/sgl-project/sglang/releases/tag/v0.5.22)。几个和旧教程不一致的地方，我们是踩过才知道的：
+01–25 章源码以 sgl-project/sglang 主干提交 `8fabf5e`（2026 年 10 月 28 日）为准，发行版对照 `v0.5.22`（2026 年 10 月 19 日）[[22]](https://github.com/sgl-project/sglang/releases/tag/v0.5.22)；第 26 章及后续章节升级到主干提交 `13e05b5`（2026 年 12 月 11 日，发行版 `v1.0.0`，Qwen4-35B-A3B 建议使用 `lmsysorg/sglang:qwen4` 镜像），历史章节源码链接仍锁定原基线不重钉行号。几个和旧教程不一致的地方，我们是踩过才知道的：
 
 - 启动命令换成了 `sglang serve MODEL_PATH`，旧的 `python -m sglang.launch_server` 仍可用[[23]](https://docs.sglang.io/docs/get-started/install)。
 - 官方镜像和 wheel 只发 CUDA 13 版本，v0.5.19 是最后一个带 CUDA 12 的发行版，驱动要先升级。
@@ -85,7 +85,7 @@ SGLang Runtime（SRT）把一次推理拆到三个进程里：HTTP 服务与 Tok
 
 > 💡 **踩过的坑**：我们曾拿着一年前的博客或教程对照主干读源码。SGLang 每周合入大量改动，文件会拆分和改名，例如 CUDA Graph runner 已拆进 model_executor/runner/，内存分配器拆进 mem_cache/allocator/。现在读源码时以类名和函数名为锚点，用 grep 定位，不按旧文章里的行号找。
 
-# 第 2 章 · 二十五章清单
+# 第 2 章 · 二十六章清单
 
 下面四张表是系列的完整目录。源码列只写文件名，链接固定到提交 8fabf5e 的完整路径；练习列是配套仓库里的目录名，随章节发布逐个填满。
 
@@ -133,8 +133,9 @@ SGLang Runtime（SRT）把一次推理拆到三个进程里：HTTP 服务与 Tok
 | [SGL-23｜实战｜Qwen3-32B：单卡到两卡的 SGLang 部署，以及迁到 Qwen3.8-27B](./23-qwen32b-deploy.md) | 一张卡该用 FP8 还是 AWQ、单卡还是两卡：复算默认 mem_fraction_static 和 KV 容量，按架构选内核，EAGLE3 什么时候开，迁到 Qwen3.8-27B 后状态槽和 KV 怎么配比 | [memory_hook.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/memory_hook.py)，[kv_cache_configurator.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/kv_cache_configurator.py) | [[79]](https://huggingface.co/Qwen/Qwen3-32B)[[80]](https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3)[[81]](https://lmsysorg.mintlify.app/cookbook/autoregressive/Qwen/Qwen3.8-27B) | [23-qwen32b-deploy](../23-qwen32b-deploy) |
 | [SGL-24｜实战｜Qwen3.8-27B：混合 GDN 视觉模型的 SGLang 部署](./24-qwen38-27b-deploy.md) | 混合 GDN 视觉模型怎么分两本账：48 层线性注意力只按请求占状态槽、16 层全注意力按 token 占 KV，平衡配比怎么算，按张量核代际选 checkpoint，5090 和 DGX Spark 的实测钉死值，视觉、工具与投机解码怎么接 | [qwen3_5.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/models/qwen3_5.py)，[kv_cache_configurator.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/kv_cache_configurator.py)，[unified_memory_pool.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/unified_memory_pool.py) | [[82]](https://huggingface.co/Qwen/Qwen3.8-27B)[[81]](https://lmsysorg.mintlify.app/cookbook/autoregressive/Qwen/Qwen3.8-27B)[[83]](https://recipes.vllm.ai/Qwen/Qwen3.8-27B) | [24-qwen-hybrid-deploy](../24-qwen-hybrid-deploy) |
 | [SGL-25｜专题｜Embedding 与 Rerank 服务：只有 prefill 的引擎怎么配](./25-embedding-rerank.md) | embedding 请求 prefill 完怎么结束；Qwen3-Embedding 为什么必须加 <code>--is-embedding</code>、Qwen3-Reranker 为什么必须不加；bge 系列的 radix cache 和分块为什么要手动关；<code>--prefill-only-disable-kv-cache</code> 省的是显存还是时间；精排 100 篇的在线算力为什么是召回的 1274 倍；<code>dimensions</code> 截维怎么声明 | [batch_result_processor.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler_components/batch_result_processor.py)，[embedding_model_spec.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/configs/embedding_model_spec.py)，[serving_rerank.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/entrypoints/openai/serving_rerank.py)，[kv_cache_configurator.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/kv_cache_configurator.py) | [[8]](https://github.com/sgl-project/sglang/blob/8fabf5e/docs/docs/supported-models/rerank_models.mdx)[[9]](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B)[[13]](https://arxiv.org/abs/2205.13147) | [25-embedding-rerank](../25-embedding-rerank) |
+| [SGL-26｜实战｜Qwen4-35B-A3B：NVFP4、PLE 放置与 DFlash2 投机部署](./26-qwen4-35b-a3b-deploy.md) | 20.48B PLE n-gram 表按显存怎么分层放置（96 GB / 32 GB / 16 GB 实验性分页），BF16 主 KV + FP8 Indexer（强制 page_size=64）+ BF16 GDN 状态双池平衡账怎么算，内置 NEXTN 3/1/4 与外挂 DFlash2 怎么选型，与 vLLM 的四处分叉 | [qwen4_exp.py](https://github.com/sgl-project/sglang/blob/13e05b5/python/sglang/srt/arg_groups/model_overrides/qwen4_exp.py)，[Qwen4-35B-A3B.mdx](https://github.com/sgl-project/sglang/blob/13e05b5/docs/cookbook/autoregressive/Qwen/Qwen4-35B-A3B.mdx) | [[85]](https://huggingface.co/Qwen/Qwen4-35B-A3B)[[86]](https://github.com/sgl-project/sglang/blob/13e05b5/docs/cookbook/autoregressive/Qwen/Qwen4-35B-A3B.mdx) | [26-qwen4-35b-a3b-deploy](../26-qwen4-35b-a3b-deploy) |
 
-> 🔑 **学到的**：四级共二十五章。L1 三章交付“能跑、能算、能测”，L2 七章交付“能读懂和修改 Scheduler 进程”，L3 六章交付“能为一个模型设计多卡部署方案”，L4 九章交付“能对线上问题做根因，能独立读懂和验证主干的新改动，能判断上游模型方的开源会把引擎推向哪里，并能把超大 MoE、稠密模型和混合架构模型落到手头的硬件上”。
+> 🔑 **学到的**：四级共二十六章。L1 三章交付“能跑、能算、能测”，L2 七章交付“能读懂和修改 Scheduler 进程”，L3 六章交付“能为一个模型设计多卡部署方案”，L4 十章交付“能对线上问题做根因，能独立读懂和验证主干的新改动，能判断上游模型方的开源会把引擎推向哪里，并能把超大 MoE、稠密模型、混合架构模型和新一代 Qwen4 落到手头的硬件上”。
 
 # 第 3 章 · 三条读法
 
@@ -208,7 +209,7 @@ zero-to-sglang/
 ├── 03-bench/            # 压测脚本（GPU）与结果统计（CPU）
 ├── 04-request-path/ … 10-attention-backend/   # L2：CPU 模拟器 + 主干对照
 ├── 11-parallelism/ … 16-structured-lora/      # L3：账本、模拟器、部署脚本
-└── 17-tuning/ … 25-embedding-rerank/               # L4：调参清单、指标解析、读 PR 工具、部署脚本
+└── 17-tuning/ … 26-qwen4-35b-a3b-deploy/        # L4：调参清单、指标解析、读 PR 工具、部署脚本
 ```
 
 约定：文件名以 sim\_ 开头的是 CPU 模拟器，以 gpu\_ 开头的需要 GPU，以 .sh 结尾的是启动或压测脚本。所有脚本在文件头注明对应的 SGLang 版本。
@@ -416,6 +417,10 @@ zero-to-sglang/
 
 [84] Shazeer N. Fast Transformer Decoding: One Write-Head is All You Need. arXiv (2019) [https://arxiv.org/abs/1911.02150](https://arxiv.org/abs/1911.02150)
 
+[85] Qwen. Qwen4-35B-A3B 模型卡. Hugging Face (2026-12-03) [https://huggingface.co/Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+
+[86] SGLang Cookbook. Qwen4-35B-A3B 部署手册 (`13e05b5`). GitHub [https://github.com/sgl-project/sglang/blob/13e05b5/docs/cookbook/autoregressive/Qwen/Qwen4-35B-A3B.mdx](https://github.com/sgl-project/sglang/blob/13e05b5/docs/cookbook/autoregressive/Qwen/Qwen4-35B-A3B.mdx)
+
 ---
 
 ## 章节列表
@@ -445,3 +450,4 @@ zero-to-sglang/
 - [SGL-23｜实战｜Qwen3-32B：单卡到两卡的 SGLang 部署，以及迁到 Qwen3.8-27B](./23-qwen32b-deploy.md)
 - [SGL-24｜实战｜Qwen3.8-27B：混合 GDN 视觉模型的 SGLang 部署](./24-qwen38-27b-deploy.md)
 - [SGL-25｜专题｜Embedding 与 Rerank 服务：只有 prefill 的引擎怎么配](./25-embedding-rerank.md)
+- [SGL-26｜实战｜Qwen4-35B-A3B：NVFP4、PLE 放置与 DFlash2 投机部署](./26-qwen4-35b-a3b-deploy.md)

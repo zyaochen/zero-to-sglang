@@ -269,4 +269,4 @@ bash serve_pool.sh bench_rr 100
 
 ---
 
-上一章：[SGL-24｜实战｜Qwen3.8-27B：混合 GDN 视觉模型的 SGLang 部署](./24-qwen38-27b-deploy.md) · [目录](./README.md)
+上一章：[SGL-24｜实战｜Qwen3.8-27B：混合 GDN 视觉模型的 SGLang 部署](./24-qwen38-27b-deploy.md) · [目录](./README.md) · 下一章：[SGL-26｜实战｜Qwen4-35B-A3B：NVFP4、PLE 放置与 DFlash2 投机部署](./26-qwen4-35b-a3b-deploy.md)
