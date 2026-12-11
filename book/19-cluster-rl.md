@@ -545,6 +545,8 @@ RL 这一半，我们的判断是 rollout 的瓶颈会长期是长尾，而不�
 
 权重同步是最容易被低估的一笔账。小模型几秒钟，没人在意；到了几百 B 的 MoE，逐张量一次调用能比 rollout 还长。checkpoint-engine 的数据说明真实瓶颈在 H2D 和 reload，互联带宽反倒富余[[18]](https://github.com/MoonshotAI/checkpoint-engine)，所以优化顺序是先减调用次数（按桶），再做流水重叠，最后才轮到换网络。和 PD 分离一样[[27]](https://arxiv.org/abs/2401.09670)，训练和推理分开部署换来的是各自独立扩缩，付出的是一次跨进程的状态搬运；这笔搬运账算清楚了，分离还是 co-located 才有依据。估算方法见 4.6 节，参数换成自己的实测值重跑一遍就行。
 
+> 💡 **2026-12 万亿 RL 底座前沿对照（Forge V2.0）**：在 2.74T 多模态 28 专家 RL + MOPD 规模下，MiniMax-M4 的 Forge V2.0 在本章讨论的四个痛点上都给出了激进解法[[28]](https://arxiv.org/abs/2612.11484)：① 多教师切换用 **Delta 专家热切换**（增量仅占全量 1%–10%，3T 模型切换 <10 秒）加约 7 秒 HBM 常驻快速恢复；② 共享前缀分支用 **Tree-MSA** 与主路径优先打包减少重复计算；③ 用 **Rollout 驱动的 EPLB** 实时重排热点专家（训练 +15%、解码 +18%、预填充 +6%）；④ 针对投机解码草稿在在线 RL 中的漂移，用 **DSpark 锚点重放（RAR）** 把期望接受长度稳在 4.4–4.6（阻止 4.42 → 4.23 退化）。
+
 # 第 6 章 · 上线核对和下一步
 
 > 📌 **上线前逐条核对**
@@ -618,6 +620,8 @@ RL 这一半，我们的判断是 rollout 的瓶颈会长期是长尾，而不�
 [26] sgl-project. RoleBasedGroup (RBG). GitHub [https://github.com/sgl-project/rbg](https://github.com/sgl-project/rbg)
 
 [27] Zhong Y, et al. DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving. OSDI (2024) [https://arxiv.org/abs/2401.09670](https://arxiv.org/abs/2401.09670)
+
+[28] MiniMax Team. MiniMax-M4: Scaling Model Intelligence Under Compute Constraints. arXiv:2612.11484 (2026-12) [https://arxiv.org/abs/2612.11484](https://arxiv.org/abs/2612.11484)
 
 ---
 

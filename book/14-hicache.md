@@ -598,6 +598,8 @@ L3 要不要开，答案取决于三个数：每 token 的重算代价、每 ran
 
 分层 KV 缓存这条路线会越走越远。CachedAttention、Mooncake、LMCache 和 HiCache 处理的是同一个问题，区别在缓存层放在引擎里还是引擎外、按会话还是按前缀组织。往后的方向大概是三个：KV 压缩让搬运更便宜，按 TP 最小公倍数切头让不同并行度的实例共享 L3，以及 PD 分离以后 prefill 和 decode 两侧都往同一个 L3 写。最后这一条是下一篇的内容。
 
+> 💡 **2026-12 前沿对照（MFlashKV 零 CPU NVMe 路径）**：HiCache 的 L2/L3 仍以主机内存池和存储后端插件为中转。2026 年 12 月随 MiniMax-M4 开源的 **MFlashKV**（MIT）则把 NVMe SSD 队列直接交由加速器驱动：`mflashkv_target.ko` 接管控制器，CUDA warp（本地 NVMe 或 RoCEv2 DOCA GPUNetIO + Hopper TMA）与昇腾 950 AIV（UDMA）经 `submit_batches` / `finish_batches` 直接读写 4 KiB 裸块，无逐 I/O CPU 参与；配合 MSA2 的 16-token = 4 KiB 块与 2 层前瞻，在匹配全 HBM 单请求 TPOT 的同时每 GB KV 存储成本降约 99.4%[[19]](https://arxiv.org/abs/2612.11484)[[20]](https://github.com/MiniMax-AI/MFlashKV)。截至 2026-12-12，SGLang 上游尚无合并的 MFlashKV / MiniMax-M4 后端实现。
+
 # 第 6 章 · 上线核对和下一步
 
 > 📌 **上线前逐条核对**
@@ -653,6 +655,10 @@ L3 要不要开，答案取决于三个数：每 token 的重算代价、每 ran
 [17] SGLang 文档. Server Arguments [https://docs.sglang.io/docs/advanced_features/server_arguments](https://docs.sglang.io/docs/advanced_features/server_arguments)
 
 [18] SGLang 文档. Hyperparameter Tuning [https://docs.sglang.io/docs/advanced_features/hyperparameter_tuning](https://docs.sglang.io/docs/advanced_features/hyperparameter_tuning)
+
+[19] MiniMax Team. MiniMax-M4: Scaling Model Intelligence Under Compute Constraints. arXiv:2612.11484 (2026-12) [https://arxiv.org/abs/2612.11484](https://arxiv.org/abs/2612.11484)
+
+[20] MiniMax-AI. MFlashKV: Accelerator-Driven 4 KiB Block NVMe KV Cache Storage Engine. GitHub (MIT) [https://github.com/MiniMax-AI/MFlashKV](https://github.com/MiniMax-AI/MFlashKV)
 
 ---
 
