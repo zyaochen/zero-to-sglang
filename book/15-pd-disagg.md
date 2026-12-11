@@ -569,6 +569,8 @@ PD 分离被讲得最多的是 KV 传输，可在 RDMA 网络上传输很少出�
 
 PD 分离往后会和 KV 缓存体系合流。Mooncake 的论文一开始就把 KV 池放在中心，P、D 和多轮对话的上下文缓存共用一个分布式池子；SGLang 的 HiCache L3 加上 D 侧的 offload，已经让上一轮的 KV 能在下一轮的 P 上命中。再往后，attention 和 FFN 拆到不同的卡、P 和 D 按负载动态切角色、跨型号的卡组成一个集群，这些都在把「一个模型实例」拆成更细的资源单元，调度和传输的复杂度会继续涨。我们读懂准入预算和流水尾巴这两本账以后，排障快了很多。
 
+> 💡 **2026-12 前沿印证（MiniMax-M4 的 EPD + AFD EP16 与原地热切换）**：上面提到的三步演进在 MiniMax-M4 报告 §3.3 与 §6.4 全部落地了具体账本——多模态推理拆为 **EPD（编码-预填充-解码）** 并支持 **5–10 秒原地 P/D 热切换**；384 路由专家的解码进一步拆为 **AFD（Attention-FFN 分离）**，叠加跨微批共享专家融合与 INT8 combine，**EP16** 成为权重带宽与 combine 通信的交点（EP8 权重读取翻倍，EP32 先于算力屋顶撞通信墙）；在持续 prefill 场景下报告还揭示了 TDP 功耗墙跨算子降频效应，通过减少片外访存的能耗调优换回约 6% 延迟收益[[34]](https://arxiv.org/abs/2612.11484)。
+
 # 第 6 章 · 上线核对和下一步
 
 > 📌 **上线前逐条核对**
@@ -654,6 +656,8 @@ PD 分离往后会和 KV 缓存体系合流。Mooncake 的论文一开始就把 
 [32] SGLang 文档. Hyperparameter Tuning [https://docs.sglang.io/docs/advanced_features/hyperparameter_tuning](https://docs.sglang.io/docs/advanced_features/hyperparameter_tuning)
 
 [33] SGLang 文档. Observability [https://docs.sglang.io/docs/advanced_features/observability](https://docs.sglang.io/docs/advanced_features/observability)
+
+[34] MiniMax Team. MiniMax-M4: Scaling Model Intelligence Under Compute Constraints. arXiv:2612.11484 (2026-12) [https://arxiv.org/abs/2612.11484](https://arxiv.org/abs/2612.11484)
 
 ---
 
