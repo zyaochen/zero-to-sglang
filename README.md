@@ -55,6 +55,7 @@
 | `21-deepseek/` | SGL-21 DeepSeek 开源与 SGLang | check_config.py 推 V4.1 注意力后端与校验 Engram 配置、align_bench.py 对齐 DeepInfer 复测测法 |
 | `22-dsv41-deploy/` | SGL-22 DeepSeek-V4.1-Flash 部署 | plan.py 按卡型分档、算每卡显存账并给启动命令，host_setup.sh 消费级主机设置，bench_h20.sh H20 压测 |
 | `23-qwen32b-deploy/` | SGL-23 Qwen3-32B 部署 | plan.py 按卡型选精度和卡数、复算默认 mem-fraction 和 KV 容量并给启动命令，含 Qwen3.8-27B 状态槽配比；smoke.py、bench.sh |
+| `24-qwen-hybrid-deploy/` | SGL-24 Qwen3.8-27B 混合 GDN 部署 | plan.py 算 Qwen3.8-27B / Qwen3.5-35B-A3B 的 TP 头整除、GDN 状态槽 + 全注意力 KV 双账容量和 MoE EP 专家分配；17 个单测 |
 | `25-embedding-rerank/` | SGL-25 Embedding 与 Rerank 服务 | `--is-embedding` 什么时候必须加、Qwen3-Reranker 为什么不能加、`--prefill-only-disable-kv-cache`、rerank 算力账、截维；起服、压测和客户端 |
 
 目录会随章节发布逐个填满，还没发布的章节目录里只有一份 README 写明计划。
