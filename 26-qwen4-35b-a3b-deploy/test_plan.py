@@ -74,6 +74,7 @@ class TestPlacementAndPlans(unittest.TestCase):
         self.assertIn('--qsa-indexer-dtype fp8_e4m3', c_mtp)
         c_df = plan.serve_command('rtx-pro-6000', 'nvfp4', 'dflash2')
         self.assertIn('--speculative-algorithm DFLASH', c_df)
+        self.assertIn('--speculative-dflash-block-size 8', c_df)
         self.assertIn('--speculative-use-block-verification', c_df)
         self.assertIn('--no-ple-offload-embedding', c_df)
 
