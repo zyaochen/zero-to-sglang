@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 580" width="1200" height="580">
+<rect x="0" y="0" width="1200" height="580" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">SGLang qwen4_exp 热路径：启动强配、异步 PLE 与多流 MTP</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">对照 SGLang 13e05b5 源码（model_overrides/qwen4_exp.py、models/qwen4_exp.py、models/qwen4_exp_mtp.py）</text>
+<rect x="40" y="128" width="1120" height="88" rx="12" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" data-role="layer"/>
+<text x="60" y="168.8" font-size="18" fill="#646A73" font-weight="bold">启动覆盖</text>
+<text x="60" y="190.2" font-size="12" fill="#646A73">qwen4_exp.py</text>
+<rect x="213.4" y="144" width="459.3" height="56" rx="8" fill="#E1EAFF" stroke="#3370FF" stroke-width="2" data-role="layer-chip"/>
+<text x="443" y="167" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">压缩 QSA 强制 page_size=64</text>
+<text x="443" y="187" font-size="12" fill="#646A73" text-anchor="middle">按 full_slot // 4 块对齐 · SM90/100/120 才放行 FP8 Indexer</text>
+<rect x="684.7" y="144" width="459.3" height="56" rx="8" fill="#FFFFFF" stroke="#C9CDD4" stroke-width="1" data-role="layer-chip"/>
+<text x="914.3" y="167" font-size="14" fill="#1F2329" text-anchor="middle">CUDA+BF16 自动卸 PLE</text>
+<text x="914.3" y="187" font-size="12" fill="#646A73" text-anchor="middle">FP8/NVFP4 默认留 GPU · MORI PD 禁 pp＞1</text>
+<rect x="40" y="228" width="1120" height="88" rx="12" fill="#F0F4FF" stroke="#82A7FC" stroke-width="1.5" data-role="layer"/>
+<text x="60" y="268.8" font-size="18" fill="#245BDB" font-weight="bold">PLE 与 HC</text>
+<text x="60" y="290.2" font-size="12" fill="#646A73">Layer 1-2</text>
+<rect x="213.4" y="244" width="459.3" height="56" rx="8" fill="#FFFFFF" stroke="#82A7FC" stroke-width="1" data-role="layer-chip"/>
+<text x="443" y="267" font-size="14" fill="#1F2329" text-anchor="middle">第 1 层前移 start_prefetch</text>
+<text x="443" y="287" font-size="12" fill="#646A73" text-anchor="middle">PinnedHost Triton gather 原样读 FP8/BF16 现转 BF16</text>
+<rect x="684.7" y="244" width="459.3" height="56" rx="8" fill="#FFFFFF" stroke="#82A7FC" stroke-width="1" data-role="layer-chip"/>
+<text x="914.3" y="267" font-size="14" fill="#1F2329" text-anchor="middle">file mmap + 8 GiB RSS 限幅</text>
+<text x="914.3" y="287" font-size="12" fill="#646A73" text-anchor="middle">DGX Spark 统一内存走 madvise 预取与 RSS 裁剪</text>
+<rect x="40" y="328" width="1120" height="88" rx="12" fill="#F0FBEF" stroke="#8EE085" stroke-width="1.5" data-role="layer"/>
+<text x="60" y="368.8" font-size="18" fill="#2EA121" font-weight="bold">QSA 10 层</text>
+<text x="60" y="390.2" font-size="12" fill="#646A73">稀疏全注意</text>
+<rect x="213.4" y="344" width="459.3" height="56" rx="8" fill="#E4FAE1" stroke="#34C724" stroke-width="2" data-role="layer-chip"/>
+<text x="443" y="367" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">tokens ＜ 1024 走 alt_stream 并行</text>
+<text x="443" y="387" font-size="12" fill="#646A73" text-anchor="middle">Indexer 评分与 QKV+Gate 重叠 · fused_sigmoid_mul 就地门控</text>
+<rect x="684.7" y="344" width="459.3" height="56" rx="8" fill="#FFFFFF" stroke="#8EE085" stroke-width="1" data-role="layer-chip"/>
+<text x="914.3" y="367" font-size="14" fill="#1F2329" text-anchor="middle">MTP decode 步直接复用 top-k</text>
+<text x="914.3" y="387" font-size="12" fill="#646A73" text-anchor="middle">lookup_mtp_sparse_indices 跳过 Indexer 计算</text>
+<rect x="40" y="428" width="1120" height="88" rx="12" fill="#FFF5EB" stroke="#FFBA6B" stroke-width="1.5" data-role="layer"/>
+<text x="60" y="468.8" font-size="18" fill="#D46B08" font-weight="bold">MTP 草稿头</text>
+<text x="60" y="490.2" font-size="12" fill="#646A73">4 路 HC</text>
+<rect x="213.4" y="444" width="459.3" height="56" rx="8" fill="#FFFFFF" stroke="#FFBA6B" stroke-width="1" data-role="layer-chip"/>
+<text x="443" y="467" font-size="14" fill="#1F2329" text-anchor="middle">_fuse_residual_linear_shared</text>
+<text x="443" y="487" font-size="12" fill="#646A73" text-anchor="middle">input_embeds_hidden_size=8192 · 替代 Linear(2H, H)</text>
+<rect x="684.7" y="444" width="459.3" height="56" rx="8" fill="#FFFFFF" stroke="#FFBA6B" stroke-width="1" data-role="layer-chip"/>
+<text x="914.3" y="467" font-size="14" fill="#1F2329" text-anchor="middle">NEXTN 3/1/4 或外挂 DFlash2</text>
+<text x="914.3" y="487" font-size="12" fill="#646A73" text-anchor="middle">二选一 · DFlash2 需 block=8 与块校验</text>
+<text x="40" y="556" font-size="12" fill="#646A73" data-role="source">来源：SGLang 13e05b5 源码走读（2026-12-11）</text>
+</svg>

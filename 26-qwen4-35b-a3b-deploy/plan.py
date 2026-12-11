@@ -201,9 +201,18 @@ def serve_command(gpu_key: str, quant: str, strategy: str = 'mtp', tp: int = 1,
     elif gpu_key == 'rtx5090':
         lines.append('--ple-offload-embedding')
         if strategy == 'mtp':
-            lines.append(f'--mem-fraction-static {mem_frac or 0.93} --disable-radix-cache --max-total-tokens 16384 --max-running-requests 4 --cuda-graph-max-bs-decode 4')
+            lines.append(
+                f'--mem-fraction-static {mem_frac or 0.93} --disable-radix-cache '
+                '--max-total-tokens 16384 --max-running-requests 4 '
+                '--chunked-prefill-size 512 --cuda-graph-max-bs-decode 4 '
+                '--cuda-graph-backend-prefill disabled'
+            )
         else:
-            lines.append(f'--mem-fraction-static {mem_frac or 0.90} --max-total-tokens 32768')
+            lines.append(
+                f'--mem-fraction-static {mem_frac or 0.90} --max-total-tokens 32768 '
+                '--max-running-requests 16 --chunked-prefill-size 2048 '
+                '--cuda-graph-backend-prefill disabled'
+            )
     elif offload:
         lines.append('--ple-offload-embedding')
         if mem_frac:
@@ -216,7 +225,7 @@ def serve_command(gpu_key: str, quant: str, strategy: str = 'mtp', tp: int = 1,
     if strategy == 'mtp':
         lines.append('--speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4')
     elif strategy == 'dflash2':
-        lines.append(f'--speculative-algorithm DFLASH --speculative-draft-model-path {DFLASH2_REPO} --speculative-num-draft-tokens 8 --speculative-draft-kv-cache-dtype bf16 --speculative-use-block-verification')
+        lines.append(f'--speculative-algorithm DFLASH --speculative-draft-model-path {DFLASH2_REPO} --speculative-dflash-block-size 8 --speculative-draft-kv-cache-dtype bf16 --speculative-use-block-verification')
 
     lines.append('--reasoning-parser auto --tool-call-parser auto')
     lines.append('--host 0.0.0.0 --port 30000')
