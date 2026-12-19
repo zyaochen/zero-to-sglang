@@ -44,7 +44,7 @@
 
 ## 第 2 章 SGLang Router 核心算法与 vLLM llm-d EPP 对照
 
-为了在不拖慢高频短请求转发的前提下解决前缀亲和与负载均衡的冲突，SGLang 团队用 Rust 重写了独立的路由代理层 `sgl-router`（源码位于主干 `sgl-model-gateway/` 目录）。选择 Rust 写代理层看重的是微秒级内存安全并发与极低的 GC 抖动，确保单实例路由进程能扛住每秒数万次前缀树查表而不成为集群入口瓶颈。
+为了在不拖慢高频短请求转发的前提下解决前缀亲和与负载均衡的冲突，SGLang 团队用 Rust 重写了独立的路由代理层 `sgl-router`（提交 `13e05b5` 位于 `sgl-router/` 目录）。选择 Rust 写代理层看重的是微秒级内存安全并发与极低的 GC 抖动，确保单实例路由进程能扛住每秒数万次前缀树查表而不成为集群入口瓶颈。
 
 ![SGLang Router 用近似基数树和双阈值在缓存与负载间切道](assets/28-agentic-serving-router/fig-01.svg)
 
@@ -332,7 +332,7 @@ python3 -m sglang_router.launch_router \
 **参考文献**
 
 - [[1]](https://www.lmsys.org/blog/2024-12-04-sglang-v0-4/) LMSYS Blog — SGLang v0.4: Zero-Overhead Batch Scheduler, Cache-Aware Load Balancer (2024-12-04)
-- [[2]](https://github.com/sgl-project/sglang/tree/13e05b5/sgl-model-gateway) SGLang 源码（提交 `13e05b5`）— `sgl-model-gateway/`（Rust `sgl-router` 近似基数树、双阈值路由与 PD 分离转发）
+- [[2]](https://github.com/sgl-project/sglang/tree/13e05b5/sgl-router) SGLang 源码（提交 `13e05b5`）— `sgl-router/`（Rust `sgl-router` 近似基数树、双阈值路由与 PD 分离转发）
 - [[3]](https://www.lmsys.org/blog/2025-09-10-sglang-hicache/) LMSYS Blog — SGLang HiCache: Fast Hierarchical KV Caching (2025-09-10)
 - [[4]](https://arxiv.org/abs/2407.00023) Srivatsa V, et al. Preble: Efficient Distributed Prompt Scheduling for LLM Serving. arXiv (2024)
 - [[5]](https://gateway-api-inference-extension.sigs.k8s.io/) Kubernetes SIG Network — Gateway API Inference Extension（EPP Endpoint Picker 与插件化打分器）
