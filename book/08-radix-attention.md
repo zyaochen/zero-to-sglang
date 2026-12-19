@@ -1,14 +1,14 @@
 # SGL-08｜原理｜RadixAttention：基数树的匹配、插入、加锁与驱逐
 
-> 🎯 <p><b>遇到的问题</b>：[SGL-07｜原理｜内存池与页表：req_to_token、token_to_kv 与 page size](./07-memory-pool.md) 里请求结束时把整页 KV 交给前缀树，新请求从树里拿走命中的槽位，分配器不够时还要树来驱逐。这一篇讲那棵树。SGLang 把所有请求的 token 序列放进一棵基数树（radix tree），每条边是一段 token，边上挂着这段 token 的 KV 槽位号。新请求先沿树走一遍，走到哪里，前面这些 token 的 KV 就不用再算。</p><p>论文管这套机制叫 RadixAttention，名字里有 attention，代码其实全在 mem_cache 里，attention 层只是照常读 req_to_token。本篇回答四个问题：树怎么匹配和分裂，正在用的前缀靠什么不被驱逐，几种驱逐顺序各适合什么负载，怎么判断自己改的代码有没有漏掉 KV。</p><p><b>主线</b>：前缀命中省下的是重算，代价是要维护一棵会分裂、会加锁、会被驱逐的树；这一篇讲这棵树怎样在省算力和占显存之间取舍。</p><p><b>读完这一篇</b>：能看着 lock_ref 和 hit_count 说清哪些节点能驱逐、按什么顺序。#cached-token 偏低时，能分清是池子、调度顺序、page size、LoRA 命名空间还是 n 采样的问题。能按负载选驱逐策略，认出四种泄漏各留下什么痕迹。</p><p><b>代码</b>：<a href="../08-radix-attention">zero-to-sglang/08-radix-attention</a>。radix_core.py 逐行复刻经典 RadixCache，包括命名空间、匹配分裂、两本锁账、只删叶子的堆驱逐和七种驱逐策略。sim_radix.py 把匹配、加锁、分配、decode、释放串成最小调度器，跑七个场景。只用标准库，一分钟内跑完，行号按主干 8fabf5e 核对。</p>
+> 🎯 <p>**遇到的问题**：[SGL-07｜原理｜内存池与页表：req_to_token、token_to_kv 与 page size](./07-memory-pool.md) 里请求结束时把整页 KV 交给前缀树，新请求从树里拿走命中的槽位，分配器不够时还要树来驱逐。这一篇讲那棵树。SGLang 把所有请求的 token 序列放进一棵基数树（radix tree），每条边是一段 token，边上挂着这段 token 的 KV 槽位号。新请求先沿树走一遍，走到哪里，前面这些 token 的 KV 就不用再算。</p><p>论文管这套机制叫 RadixAttention，名字里有 attention，代码其实全在 mem_cache 里，attention 层只是照常读 req_to_token。本篇回答四个问题：树怎么匹配和分裂，正在用的前缀靠什么不被驱逐，几种驱逐顺序各适合什么负载，怎么判断自己改的代码有没有漏掉 KV。</p><p>**主线**：前缀命中省下的是重算，代价是要维护一棵会分裂、会加锁、会被驱逐的树；这一篇讲这棵树怎样在省算力和占显存之间取舍。</p><p>**读完这一篇**：能看着 lock_ref 和 hit_count 说清哪些节点能驱逐、按什么顺序。#cached-token 偏低时，能分清是池子、调度顺序、page size、LoRA 命名空间还是 n 采样的问题。能按负载选驱逐策略，认出四种泄漏各留下什么痕迹。</p><p>**代码**：<a href="../08-radix-attention">zero-to-sglang/08-radix-attention</a>。radix_core.py 逐行复刻经典 RadixCache，包括命名空间、匹配分裂、两本锁账、只删叶子的堆驱逐和七种驱逐策略。sim_radix.py 把匹配、加锁、分配、decode、释放串成最小调度器，跑七个场景。只用标准库，一分钟内跑完，行号按主干 8fabf5e 核对。</p>
 
-# 导读 · 结论先行
+# 导读：结论先行
 
-1. **树里存的是槽位号，KV 本身不动。**每个节点的 key 是一段 token，value 是这段 token 在 KV 池里的槽位号。命中就是把树里的槽位号抄进新请求的 req_to_token 行，前缀部分跳过 prefill。
-2. **匹配停在节点中间就分裂。**新请求和某条边只共享前一半时，这条边在分歧点切成两段，前段继承原节点的锁计数、优先级和命中次数。插入走的是同一条路，只是走到头以后把剩下的 token 挂成新叶子。
-3. **lock_ref 决定能不能驱逐。**请求准入时从命中的节点一路加锁到根，结束时一路解锁。lock_ref 从 0 变 1 的那一刻，这段长度从 evictable 挪到 protected；任何时刻 available + evictable + protected + uncached 等于池子总量，空闲时 protected 和 uncached 都必须是 0。
-4. **驱逐只删没锁的叶子。**所有可驱逐叶子按策略建小根堆，弹一个删一个；父节点因此变成无锁叶子时压回堆里。默认按最近访问时间（lru）。热点会迁移时别用 lfu，旧内容会被钉在树里；多轮对话要压尾延迟，T-LRU 在模拟里把超 1024 token 的请求占比从 16.1% 压到 10.4%。
-5. **命中率不只看池子。**调度顺序、page size、LoRA、n 采样都会改命中率。lpm 在等待队列超过 128 条时退回 fcfs。同一批里的 n 条采样互相看不到前缀，要靠预热。不同 LoRA 的请求哪怕 token 完全相同也走不到同一棵子树。
+1. **树里存的是槽位号，KV 本身不动**。每个节点的 key 是一段 token，value 是这段 token 在 KV 池里的槽位号。命中就是把树里的槽位号抄进新请求的 req_to_token 行，前缀部分跳过 prefill。
+2. **匹配停在节点中间就分裂**。新请求和某条边只共享前一半时，这条边在分歧点切成两段，前段继承原节点的锁计数、优先级和命中次数。插入走的是同一条路，只是走到头以后把剩下的 token 挂成新叶子。
+3. **lock_ref 决定能不能驱逐**。请求准入时从命中的节点一路加锁到根，结束时一路解锁。lock_ref 从 0 变 1 的那一刻，这段长度从 evictable 挪到 protected；任何时刻 available + evictable + protected + uncached 等于池子总量，空闲时 protected 和 uncached 都必须是 0。
+4. **驱逐只删没锁的叶子**。所有可驱逐叶子按策略建小根堆，弹一个删一个；父节点因此变成无锁叶子时压回堆里。默认按最近访问时间（lru）。热点会迁移时别用 lfu，旧内容会被钉在树里；多轮对话要压尾延迟，T-LRU 在模拟里把超 1024 token 的请求占比从 16.1% 压到 10.4%。
+5. **命中率不只看池子**。调度顺序、page size、LoRA、n 采样都会改命中率。lpm 在等待队列超过 128 条时退回 fcfs。同一批里的 n 条采样互相看不到前缀，要靠预热。不同 LoRA 的请求哪怕 token 完全相同也走不到同一棵子树。
 
 ![一棵基数树的一生：插入、分裂、挂输出、从叶子开始裁](assets/08-radix-attention/fig-01.svg)
 
@@ -16,7 +16,7 @@
 
 **📎 与系列其他文档的分工**：调度器怎么按 KV 余量收请求、lpm 和 dfs-weight 怎么排队，见 [SGL-05｜原理｜调度器：waiting、running 与 KV 预算](./05-scheduler.md)。槽位和页怎么分配、为什么前缀树只收整页，见 [SGL-07｜原理｜内存池与页表：req_to_token、token_to_kv 与 page size](./07-memory-pool.md)。overlap 调度下 checkpoint 和下一批准入的先后，留给 [SGL-09｜原理｜Overlap 调度与 CUDA Graph：把 CPU 开销藏到 GPU 后面](./09-overlap-cudagraph.md)。树之外再挂 CPU 内存和远端存储做第二、三级缓存，留给 [SGL-14｜原理｜HiCache：显存、主机内存、远端存储三层 KV 缓存](./14-hicache.md)。PD 分离时 decode 侧要不要建树，留给 [SGL-15｜原理｜PD 分离：prefill 和 decode 拆到两组卡上](./15-pd-disagg.md)。LoRA 请求的批处理，留给 [SGL-16｜原理｜结构化输出与多 LoRA：约束解码和 adapter 批处理的代价](./16-structured-lora.md)。按负载调参的完整流程，留给 [SGL-17｜实战｜参数调优手册：从日志倒推配置](./17-tuning.md)。cache_hit_rate 怎么上监控，留给 [SGL-18｜实战｜可观测与 profiling：从指标到 kernel](./18-observability.md)。多副本之间按前缀路由，留给 [SGL-19｜实战｜集群与 RL rollout：路由、权重同步与长尾](./19-cluster-rl.md)。
 
-# 第 1 章 · 问题：同样的系统提示词，为什么还在重算
+# 第 1 章 问题：相同系统提示词仍被重算的根因
 
 线上常见的情形：
 
@@ -42,15 +42,15 @@
 | 线上实际跑的是哪棵树 | 2.9 |
 | lpm 为什么在高负载时失效，n 采样为什么要预热 | 4.4、4.5 |
 
-# 第 2 章 · 原理：一棵存槽位号的基数树
+# 第 2 章 原理：一棵存槽位号的基数树
 
-## 2.1 为什么是基数树
+## 2.1 选择基数树的理由
 
 在 SGLang 之前，vLLM 的 PagedAttention 已经能在同一条请求的 n 次采样之间共享 KV，但跨请求复用要调用方显式声明[[1]](https://arxiv.org/abs/2309.06180)。SGLang 论文观察到 LLM 程序里大量的共享是隐式的：few-shot 的示例、多轮对话的历史、Agent 每一步都带的工具描述、tree-of-thought 的公共前缀。它的做法是请求结束后 KV 不立刻释放，整段 token 序列连同槽位号插进一棵基数树；新请求来了先做最长前缀匹配，命中部分直接复用[[2]](https://arxiv.org/abs/2312.07104)。
 
 选基数树，是因为前缀共享天然是树形的：两条请求共享前 k 个 token，就在第 k 个 token 处分叉。基数树把没有分叉的一串 token 压成一条边，节点数和分叉数同阶，匹配代价和命中长度成正比，和树里存了多少 token 无关。论文在 few-shot、多轮对话、自洽采样、Agent 等负载上测到 50% 到 99% 的命中率，吞吐最高提高 6.4 倍；缓存感知调度拿到的命中率平均是理论最优的 96%[[2]](https://arxiv.org/abs/2312.07104)。LMSYS 发布 RadixAttention 时的博客给的是最高 5 倍吞吐[[3]](https://www.lmsys.org/blog/2024-01-17-sglang/)。
 
-论文还证明了一个结论：一批请求按基数树的深度优先顺序处理，在缓存放得下最长请求时命中率最优；lpm（最长前缀优先）是这个顺序的近似。所以树和调度是一起设计的，[SGL-05｜原理｜调度器：waiting、running 与 KV 预算](./05-scheduler.md) 讲过的 lpm 和 dfs-weight 两种排序就是这个结论的落地[（schedule_policy.py:506 \_sort_by_dfs_weight）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/schedule_policy.py#L506)。树负责「能复用多少」，调度负责「按什么顺序跑才能少被驱逐」。
+论文还证明了一个结论：一批请求按基数树的深度优先顺序处理，在缓存放得下最长请求时命中率最优；lpm（最长前缀优先）是这个顺序的近似。所以树和调度是一起设计的，[SGL-05｜原理｜调度器：waiting、running 与 KV 预算](./05-scheduler.md) 讲过的 lpm 和 dfs-weight 两种排序就是这个结论的实现[（schedule_policy.py:506 \_sort_by_dfs_weight）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/schedule_policy.py#L506)。树负责「能复用多少」，调度负责「按什么顺序跑才能少被驱逐」。
 
 名字容易误导。[layers/radix_attention.py:60](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/radix_attention.py#L60) 里的 RadixAttention 只是一个 attention 层的外壳，forward 最后调 get_attn_backend().forward，和树没有任何关系。树在 mem_cache 里，经典实现是 radix_cache.py，线上默认是 unified_radix_cache.py。
 
@@ -70,7 +70,7 @@ attention kernel 看到的只是一张 req_to_token 表，前缀槽位是树里�
 
 match_prefix 先把 key 整页对齐，然后从根开始，每一步用 child_key 找子节点，比较子节点的 key 和剩余 key 的公共长度[（radix_cache.py:364）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/radix_cache.py#L364)。公共长度等于子节点 key 长度，就把这个节点的槽位号接到结果上，继续往下走；小于子节点 key 长度，说明匹配停在这条边的中间，调 \_split_node 把它切开，再把前半段的槽位号接上，停止。沿路每个节点的 last_access_time 都刷新成当前时间，LRU 靠的就是这个时间戳。
 
-\_split_node 把 child 拆成 new（前 n 个 token）→ child（剩下的）[（radix_cache.py:677）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/radix_cache.py#L677)。new 继承 child 的 lock_ref、priority 和 hit_count，所以分裂前后每个 token 被几条请求锁着没有变，evictable 和 protected 两本账也不用动。实验里 B 分裂 A 的节点后，上半段 [1000..1011] 是 lock 2，下半段 [1, 2, 3, 4, 5] 是 lock 1：上半段继承了 A 的那把锁，B 准入时又加了一把。
+\_split_node 把 child 拆成父节点 new（前 n 个 token）和子节点 child（剩下的）[（radix_cache.py:677）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/radix_cache.py#L677)。new 继承 child 的 lock_ref、priority 和 hit_count，所以分裂前后每个 token 被几条请求锁着没有变，evictable 和 protected 两本账也不用动。实验里 B 分裂 A 的节点后，上半段 [1000..1011] 是 lock 2，下半段 [1, 2, 3, 4, 5] 是 lock 1：上半段继承了 A 的那把锁，B 准入时又加了一把。
 
 匹配有一个上限：调度器只拿 input_ids 的前 input_len − 1 个去匹配[（schedule_batch.py:1773 \_compute_max_prefix_len）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/schedule_batch.py#L1773)。最后一个 token 必须真的跑一遍前向，才能拿到它的 logits 采样第一个输出 token。
 
@@ -86,12 +86,12 @@ insert 进入 \_insert_helper，前半段和匹配一样沿树往下走，遇到
 
 路径上有两个统计要维护：
 
-- **priority 沿路径取 max。**插入请求的 priority 会写到它经过的每一个节点上，只升不降。高优先级请求用过的系统提示词，哪怕后来被一堆低优先级请求共享，优先级也留在高位。
-- **hit_count 只给新增的部分 +1。**每条请求带着 cache_inserted_len，记录自己已经插过多长。chunked prefill 分几块插入同一条请求时，只有超过 cache_inserted_len 的那段节点 hit_count 加 1，同一条请求不会把自己算成多次命中。lfu 和 slru 的排序都依赖 hit_count，这个去重直接决定它们的行为。
+- **priority 沿路径取 max**。插入请求的 priority 会写到它经过的每一个节点上，只升不降。高优先级请求用过的系统提示词，哪怕后来被一堆低优先级请求共享，优先级也留在高位。
+- **hit_count 只给新增的部分 +1**。每条请求带着 cache_inserted_len，记录自己已经插过多长。chunked prefill 分几块插入同一条请求时，只有超过 cache_inserted_len 的那段节点 hit_count 加 1，同一条请求不会把自己算成多次命中。lfu 和 slru 的排序都依赖 hit_count，这个去重直接决定它们的行为。
 
 官方驱逐策略文档补了三种 hit_count 不加 1 的情况：chunked prefill 的中间块、被驱逐后重新插入的节点、HiCache write-back 模式下回写的节点[[5]](https://docs.sglang.io/docs/advanced_features/radix_eviction_policy)。所以 hit_count 的含义是「有多少条不同的请求完整用过这段前缀」，不是「被读了多少次」。
 
-radix_cache.py 文件末尾的 \_\_main\_\_ 有一个五次插入的小例子，实验 4.1 第 0 步原样复刻：插入 [1,2,3]、再插一次 [1,2,3]、[1,2,4,5]、[1,2,4,5,6,7]、[8..12]。第二次插 [1,2,3] 树里已有 3 个、新增 0 个；插 [1,2,4,5] 时 [1,2,3] 在第 2 个 token 处分裂成 [1,2] → [3]。最后 [1,2] 的 hit 是 4，[3] 和 [4,5] 各是 2，[6,7] 是 1；匹配 [1,2,3,13,14] 命中 3 个。
+radix_cache.py 文件末尾的 \_\_main\_\_ 有一个五次插入的小例子，实验 4.1 第 0 步原样复刻：插入 [1,2,3]、再插一次 [1,2,3]、[1,2,4,5]、[1,2,4,5,6,7]、[8..12]。第二次插 [1,2,3] 树里已有 3 个、新增 0 个；插 [1,2,4,5] 时 [1,2,3] 在第 2 个 token 处分裂成父节点 [1,2] 和子节点 [3]。最后 [1,2] 的 hit 是 4，[3] 和 [4,5] 各是 2，[6,7] 是 1；匹配 [1,2,3,13,14] 命中 3 个。
 
 ## 2.5 checkpoint：请求还在跑，前缀先进树
 
@@ -117,7 +117,7 @@ inc_lock_ref 从给定节点往根走，每个节点 lock_ref + 1；某个节点
 
 两本账要分开记，是因为调度器问的是两个不同的问题。「还能收多少请求」看 available + evictable，可驱逐的部分随时能腾出来；「token usage 是多少」看 total − available − evictable，被锁住的才算真正在用。B 准入那一步，A 的 17 个 token 被两条请求锁着，protected 仍然是 17，分裂和第二把锁都不会让它重复计数。
 
-dec_lock_ref 没有 lock_ref >= 0 的断言。多解一次锁，lock_ref 会变成 −1，下一条请求加锁时从 −1 变 0，没有经过 0 → 1，长度不会挪进 protected，这段前缀在被使用的同时还躺在可驱逐集合里。mini-sglang 的 lock_handle 在解锁时有 assert ref_count >= 0[（kvcache/radix_cache.py:113）](https://github.com/sgl-project/mini-sglang/blob/main/python/minisgl/kvcache/radix_cache.py#L113)，主干的经典树没有。
+dec_lock_ref 没有 lock_ref >= 0 的断言。多解一次锁，lock_ref 会变成 −1，下一条请求加锁时从 −1 变 0，没有经过 0 到 1 的跳变，长度不会挪进 protected，这段前缀在被使用的同时还躺在可驱逐集合里。mini-sglang 的 lock_handle 在解锁时有 assert ref_count >= 0[（kvcache/radix_cache.py:113）](https://github.com/sgl-project/mini-sglang/blob/main/python/minisgl/kvcache/radix_cache.py#L113)，主干的经典树没有。
 
 Unified 树的 sanity_check 会报 lock_ref < 0[（unified_tree_core.py:3088）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/unified_cache/unified_tree_core.py#L3088)，但它只在 SGLANG_ENABLE_TREE_CACHE_SANITY_CHECK 打开、且模型是 SWA 或 Mamba 混合架构时才被调用[（invariant_checker.py:484）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler_components/invariant_checker.py#L484)。4.7 节会看到这是四种泄漏里最难查的一种。
 
@@ -179,7 +179,7 @@ Unified 树的核心默认用 Rust 实现，环境变量 SGLANG_UNIFIED_RADIX_TR
 
 语义上两棵树一致：匹配分裂、priority 取 max、hit_count 去重、两本账、只删叶子。差别在 split_prompt：Unified 树只在只有一个 BASE 组件时才做[（unified_radix_cache.py:1285）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/unified_radix_cache.py#L1285)，SWA 和 Mamba 混合模型上 prompt 和输出不切开，priority 策略的「先删输出」也就不成立。T-LRU 需要的两个长度字段也只在 Unified 树上维护。
 
-## 2.10 vLLM 怎么做
+## 2.10 vLLM 的做法
 
 vLLM 的 Automatic Prefix Caching 默认开启，它不建树，给每个满块算一个哈希。哈希的输入是这个块的 token 加上父块的哈希，所以一个哈希值唯一代表从开头到这个块的整段前缀；全局一张表把哈希映射到物理块，新请求按块逐个查表[[8]](https://docs.vllm.ai/en/latest/design/prefix_caching.html)。哈希算法默认 sha256，也可选 sha256_cbor、xxhash 和 xxhash_cbor；LoRA ID、多模态输入的哈希和 cache_salt 都会混进块哈希，避免不同适配器或租户串用 KV[[9]](https://github.com/vllm-project/vllm/blob/a23fd9903418de0e1d3757bb23e2f1697eb066f3/vllm/v1/core/kv_cache_utils.py)。
 
@@ -206,7 +206,7 @@ mini-sglang 的基数树[[10]](https://github.com/sgl-project/mini-sglang)去掉
 
 课程第 8 章（[RadixAttention 与前缀缓存](https://github.com/datawhalechina/zero-to-sglang/blob/main/course-material/ch/part2/第8章_RadixAttention与前缀缓存.md)）用一个例子走完 match、schedule、lock、evict、free 的完整生命周期，并指出一个容易忽略的点：共享成功的前缀页在请求结束时不会被释放，只会解锁，等空间压力触发驱逐时才真正回到空闲表[[11]](https://github.com/datawhalechina/zero-to-sglang)。配套的代码篇（[代码](https://github.com/datawhalechina/zero-to-sglang/blob/main/course-material/ch/part2/第8章_RadixAttention与前缀缓存_代码.md)）沿 mini-sglang 的 prefill 分配加锁、decode、结束和 abort 读一遍，读完再看主干的 checkpoint 会顺很多。
 
-# 第 3 章 · 源码走读：一段前缀从命中到被驱逐的 18 个落脚点
+# 第 3 章 源码走读：一段前缀从命中到被驱逐的 18 个落脚点
 
 按请求进入、准入、跑、结束、驱逐、检查的顺序排列，路径相对 python/sglang/srt/。
 
@@ -221,17 +221,17 @@ mini-sglang 的基数树[[10]](https://github.com/sgl-project/mini-sglang)去掉
 | 7 | [schedule_policy.py:314](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/schedule_policy.py#L314) | 等待队列超过 128 条时 lpm、hrrn 退回 fcfs |
 | 8 | [schedule_policy.py:356](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/schedule_policy.py#L356) | 批内去重：和队列前面的请求共享超过 32 token 的推后 |
 | 9 | [schedule_policy.py:1695](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/schedule_policy.py#L1695) | 准入提交，req.lock = tree_cache.lock(last_node) |
-| 10 | [radix_cache.py:582 inc_lock_ref](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/radix_cache.py#L582) | 一路加锁到根，0 → 1 时 evictable 挪到 protected |
+| 10 | [radix_cache.py:582 inc_lock_ref](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/radix_cache.py#L582) | 一路加锁到根，从 0 变 1 时 evictable 挪到 protected |
 | 11 | [mem_cache/common.py:271 checkpoint_kv_cache](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/common.py#L271) | 每块 prefill 之后把已算的部分发布进树 |
 | 12 | [radix_cache.py:450 \_insert_cache](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/radix_cache.py#L450) | 插入、释放重复槽位、split_prompt 再插一次 prompt |
 | 13 | [radix_cache.py:705 \_insert_helper](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/radix_cache.py#L705) | priority 取 max，超过 inserted_len 的部分 hit_count + 1 |
-| 14 | [mem_cache/common.py:418 release_kv_cache](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/common.py#L418) | checkpoint → 还 [protected_len, allocated) → 解锁 |
+| 14 | [mem_cache/common.py:418 release_kv_cache](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/common.py#L418) | 先 checkpoint，再归还 [protected_len, allocated)，最后解锁 |
 | 15 | [allocator/base.py:155](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/allocator/base.py#L155) | 分配不够时差多少驱逐多少 |
 | 16 | [radix_cache.py:552 evict](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/radix_cache.py#L552) | 可驱逐叶子建堆，弹一个删一个，父节点压回 |
 | 17 | [evict_policy.py:49 TLRUStrategy](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/evict_policy.py#L49) | TEL-safe 的节点打分 −1，最先被删 |
 | 18 | [invariant_checker.py:79](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler_components/invariant_checker.py#L79) | 空闲时核对五本账之和等于总量，不等就报泄漏 |
 
-# 第 4 章 · 实验：在 CPU 上看树怎么长、怎么被裁
+# 第 4 章 实验：CPU 上观察树的生长与裁剪
 
 实验都在 CPU 上跑，只用标准库。radix_core.py 和源码的差别只有三处：时间用逻辑时钟，结果可复现。可驱逐叶子现场遍历，不做增量维护。T-LRU 的两个长度字段也放进经典树里算。所有数字都是模拟结果，用来看趋势和量级。
 
@@ -269,7 +269,7 @@ python3 sim_radix.py --scenario walk --page-size 1
   available 227 + evictable 29 + protected 0 + uncached 0 = 256 == total 256
 ```
 
-第 3 步 protected 是 17 不是 29：分裂出来的上半段只是把 A 原来那个节点切开，B 加的第二把锁没有经过 0 → 1，不重复计。uncached 3 是 B 自己的 [7, 8, 9]，还没进树。第 4 步 B 释放后 evictable 4，是 B 的 [7, 8, 9, 801] 进了树、没人锁；A 还锁着 17 个 prompt token，它的 3 个输出 token 还算 uncached。A 释放后 protected 和 uncached 都归零，空闲时看到的就该是这个状态。
+第 3 步 protected 是 17 不是 29：分裂出来的上半段只是把 A 原来那个节点切开，B 加的第二把锁没有经过 0 到 1 的跳变，不重复计。uncached 3 是 B 自己的 [7, 8, 9]，还没进树。第 4 步 B 释放后 evictable 4，是 B 的 [7, 8, 9, 801] 进了树、没人锁；A 还锁着 17 个 prompt token，它的 3 个输出 token 还算 uncached。A 释放后 protected 和 uncached 都归零，空闲时看到的就该是这个状态。
 
 同一个实验加 --page-size 4 再跑一遍，A 的 17 个 token 只有 16 个进树，checkpoint 后账上是 protected 16 + uncached 4；结束后 A 的输出节点变成 [5, 901, 902, 903]，B 的变成 [7, 8, 9, 801]：整页对齐把 prompt 边界吞掉了，split_prompt 切不出纯 prompt 段，这两个节点的 prio 都是 0。大页下 priority 策略「先删输出」的效果会打折扣。
 
@@ -435,7 +435,7 @@ python3 sim_radix.py --scenario leak
 
 > 💡 **实验记录**：七个场景各跑了一遍，又做了三个改动：walk 场景把 B 的系统提示词改成 13 个 token、--page-size 4，看 B 命中多少、分裂点在哪。policy 场景把 tlru 的 threshold 从 1024 改成 2048，看 chat 负载的超 SLO 比例怎么变。leak 场景在 radix_core.py 的 dec_lock_ref 里加 assert node.lock_ref >= 0，确认第 4 种 bug 在第一次多解锁时就被抓住。命令和期望输出见 [README.md](../08-radix-attention/README.md)，实现见 [radix_core.py](../08-radix-attention/radix_core.py) 和 [sim_radix.py](../08-radix-attention/sim_radix.py)，边界用例见 [test_radix.py](../08-radix-attention/test_radix.py)。
 
-# 第 5 章 · 调过的参数和踩过的坑
+# 第 5 章：调过的参数和踩过的坑
 
 ## 5.1 动过的参数
 
@@ -482,7 +482,7 @@ RadixAttention 的价值在于把前缀复用从「调用方声明」变成「�
 
 驱逐策略方面，T-LRU 是第一个直接对尾延迟优化的策略，思路是承认命中率和 TTFT SLO 是两个目标，接受少量命中率损失换尾延迟。它目前只在 Unified 树上可用，参数要按自己的 SLO 和消息长度估。我们会在多轮对话服务上先用 lru 跑一周拿基线，再拿 tlru 做 A/B，比较 TTFT 的 P90、P99 和超 SLO 比例，命中率只作参考。
 
-# 第 6 章 · 上线核对和下一步
+# 第 6 章：上线核对和下一步
 
 > 📌 **上线前逐条核对**
 > - 估过工作集（活跃会话数 × 历史长度，或模板数 × 模板长度），和 KV 池容量比较过

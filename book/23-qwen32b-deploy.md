@@ -1,14 +1,14 @@
 # SGL-23｜实战｜Qwen3-32B：单卡到两卡的 SGLang 部署，以及迁到 Qwen3.8-27B
 
-> 🎯 <p><b>遇到的问题</b>：Qwen3-32B 是稠密模型，BF16 权重 65.5 GB，一张 80 GB 的 H100 装得下权重，却装不下几条 32K 请求的 KV<a href="https://huggingface.co/Qwen/Qwen3-32B">[1]</a><a href="https://huggingface.co/Qwen/Qwen3-32B/blob/main/config.json">[2]</a>。同一个模型在 H20 上 FP8 单卡能放约 20 万 token，在 4090 上 AWQ 单卡默认参数直接起不来。</p><p>SGLang 的 cookbook 只写了 H100、H200、B200 一类数据中心卡用 TP1<a href="https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3">[3]</a>，Ampere、Ada 和消费级卡怎么配要自己算。这一篇把账从显存一路算到启动命令，再说明迁到 Qwen3.8-27B 时哪一笔账变了。</p><p><b>主线</b>：先按每 token 256 KiB 的 KV 算出一张卡能放多少 token，再按架构选精度：Hopper 和 Blackwell 走 FP8，Ampere 和 24 GB 卡走 AWQ。单卡放不下或 KV 不够就上 TP2，单流慢再加 EAGLE3。迁到 Qwen3.8-27B 时，账从 KV 换成 GDN 状态槽。</p><p><b>读完这一篇</b>：拿到一张卡，能算出 SGLang 默认会留多少显存、KV 还剩多少 token，按架构选 FP8 还是 AWQ、单卡还是两卡。能写出带 parser、YaRN 和 EAGLE3 的启动命令，知道每个开关在日志里怎么核对。换到 Qwen3.8-27B，知道 GDN 状态槽为什么让默认配比压低并发，平衡值怎么算。</p><p><b>数据来源</b>：H20 上的速度来自 Qwen 官方的 SGLang 基准<a href="https://qwen.readthedocs.io/en/latest/getting_started/speed_benchmark.html">[4]</a>，EAGLE3 的加速比和量化精度来自 AngelSlim 的公开评测<a href="https://huggingface.co/AngelSlim/Qwen3-32B_eagle3">[5]</a>，Qwen3.8-27B 的配比和 5090 数据来自 SGLang 和 vLLM 的 cookbook。跨引擎的吞吐对比取自 GPUStack、JarvisLabs 的公开压测和 vLLM 仓库里的几个 issue，第 6 章逐条注明硬件、版本和负载。各卡型的 KV 容量和理论上限没有逐卡实测，按 config.json、checkpoint 体积和 SGLang 的默认值公式推算，正文标为<b>估算</b>，2.3 节拿公开数据对过一遍。压测方法沿用 [SGL-03｜上手｜指标与压测：TTFT、TPOT、ITL 与 goodput](./03-bench.md)。</p><p><b>代码</b>：配套实验在 <a href="../23-qwen32b-deploy">zero-to-sglang/23-qwen32b-deploy</a>。<a href="../23-qwen32b-deploy/plan.py">plan.py</a> 输入卡型，复算 SGLang 默认的 mem_fraction_static，给出精度、卡数、KV 容量和启动命令。<a href="../23-qwen32b-deploy/smoke.py">smoke.py</a> 是 7.3 节的冒烟测试，<a href="../23-qwen32b-deploy/bench.sh">bench.sh</a> 是第 6 章的并发扫描。全部只用标准库，plan.py 带 25 个单测，不需要 GPU。Qwen3.8-27B 的配比计算器在 [SGL-24｜实战｜Qwen3.8-27B：混合 GDN 视觉模型的 SGLang 部署](./24-qwen38-27b-deploy.md) 的配套目录里。</p>
+> 🎯 <p>**遇到的问题**：Qwen3-32B 是稠密模型，BF16 权重 65.5 GB，一张 80 GB 的 H100 装得下权重，却装不下几条 32K 请求的 KV<a href="https://huggingface.co/Qwen/Qwen3-32B">[1]</a><a href="https://huggingface.co/Qwen/Qwen3-32B/blob/main/config.json">[2]</a>。同一个模型在 H20 上 FP8 单卡能放约 200k token，在 4090 上 AWQ 单卡默认参数直接起不来。</p><p>SGLang 的 cookbook 只写了 H100、H200、B200 一类数据中心卡用 TP1<a href="https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3">[3]</a>，Ampere、Ada 和消费级卡怎么配要自己算。这一篇把账从显存一路算到启动命令，再说明迁到 Qwen3.8-27B 时哪一笔账变了。</p><p>**主线**：先按每 token 256 KiB 的 KV 算出一张卡能放多少 token，再按架构选精度：Hopper 和 Blackwell 走 FP8，Ampere 和 24 GB 卡走 AWQ。单卡放不下或 KV 不够就上 TP2，单流慢再加 EAGLE3。迁到 Qwen3.8-27B 时，账从 KV 换成 GDN 状态槽。</p><p>**读完这一篇**：拿到一张卡，能算出 SGLang 默认会留多少显存、KV 还剩多少 token，按架构选 FP8 还是 AWQ、单卡还是两卡。能写出带 parser、YaRN 和 EAGLE3 的启动命令，知道每个开关在日志里怎么核对。换到 Qwen3.8-27B，知道 GDN 状态槽为什么让默认配比压低并发，平衡值怎么算。</p><p>**数据来源**：H20 上的速度来自 Qwen 官方的 SGLang 基准<a href="https://qwen.readthedocs.io/en/latest/getting_started/speed_benchmark.html">[4]</a>，EAGLE3 的加速比和量化精度来自 AngelSlim 的公开评测<a href="https://huggingface.co/AngelSlim/Qwen3-32B_eagle3">[5]</a>，Qwen3.8-27B 的配比和 5090 数据来自 SGLang 和 vLLM 的 cookbook。跨引擎的吞吐对比取自 GPUStack、JarvisLabs 的公开压测和 vLLM 仓库里的几个 issue，第 6 章逐条注明硬件、版本和负载。各卡型的 KV 容量和理论上限没有逐卡实测，按 config.json、checkpoint 体积和 SGLang 的默认值公式推算，正文标为**估算**，2.3 节拿公开数据对过一遍。压测方法沿用 [SGL-03｜上手｜指标与压测：TTFT、TPOT、ITL 与 goodput](./03-bench.md)。</p><p>**代码**：配套实验在 <a href="../23-qwen32b-deploy">zero-to-sglang/23-qwen32b-deploy</a>。<a href="../23-qwen32b-deploy/plan.py">plan.py</a> 输入卡型，复算 SGLang 默认的 mem_fraction_static，给出精度、卡数、KV 容量和启动命令。<a href="../23-qwen32b-deploy/smoke.py">smoke.py</a> 是 7.3 节的冒烟测试，<a href="../23-qwen32b-deploy/bench.sh">bench.sh</a> 是第 6 章的并发扫描。全部只用标准库，plan.py 带 25 个单测，不需要 GPU。Qwen3.8-27B 的配比计算器在 [SGL-24｜实战｜Qwen3.8-27B：混合 GDN 视觉模型的 SGLang 部署](./24-qwen38-27b-deploy.md) 的配套目录里。</p>
 
-# 导读 · 结论先行
+# 导读：结论先行
 
-1. **先算 KV 还剩多少，再选精度。**Qwen3-32B 有 64 层、8 个 KV 头，KV 每 token 256 KiB，一条 32K 请求就是 8 GiB[[2]](https://huggingface.co/Qwen/Qwen3-32B/blob/main/config.json)。H100 跑 BF16 单卡，SGLang 默认留出 13.6 GiB 给激活和 CUDA Graph，KV 只剩约 1.8 万 token（**估算**），连一条满长请求都放不下。
-2. **mem_fraction_static 的默认值是算出来的。**SGLang 按 chunked_prefill_size 和 CUDA Graph 档数预留显存，大于 60 GiB 的卡至少留 10 GiB。小卡把 chunk 压到 2048，默认值会跟着升高，4090 从 0.704 升到 0.831，这一步比手调 mem_fraction_static 稳。
-3. **按架构选精度。**Hopper 和 Blackwell 用 FP8，走分块 FP8 GEMM。Ampere 没有 FP8 算力，FP8 退成 Marlin 仅权重量化，选 AWQ 更划算。Ada 支持 FP8，但分块 FP8 在 SM89 上落到 Triton 内核，24 GB 的 4090 用 AWQ 两卡更合适。
-4. **单流慢先开 EAGLE3。**AngelSlim 的 1 层草稿只有 1.46 GB，H20 单卡 batch 1 平均从 43 tok/s 提到 74 tok/s，接受长度 1.91[[5]](https://huggingface.co/AngelSlim/Qwen3-32B_eagle3)。代价是每张卡多一份草稿权重和草稿 KV，KV 紧的卡要先算清楚。
-5. **迁到 Qwen3.8-27B，账从 KV token 换成状态槽。**64 层里有 48 层是 Gated DeltaNet，每条请求固定占一块状态，--mamba-full-memory-ratio 决定状态和 KV 怎么分。默认 0.9 给 KV 分得太多，状态槽先用完而 KV 池空着；平衡配比和钉死并发的算法见第 8 章，完整数字与实战在 [SGL-24｜实战｜Qwen3.8-27B：混合 GDN 视觉模型的 SGLang 部署](./24-qwen38-27b-deploy.md)[[6]](https://lmsysorg.mintlify.app/cookbook/autoregressive/Qwen/Qwen3.8-27B)。
+1. **先算 KV 还剩多少，再选精度**。Qwen3-32B 有 64 层、8 个 KV 头，KV 每 token 256 KiB，一条 32K 请求就是 8 GiB[[2]](https://huggingface.co/Qwen/Qwen3-32B/blob/main/config.json)。H100 跑 BF16 单卡，SGLang 默认留出 13.6 GiB 给激活和 CUDA Graph，KV 只剩约 18k token（**估算**），连一条满长请求都放不下。
+2. **mem_fraction_static 的默认值是算出来的**。SGLang 按 chunked_prefill_size 和 CUDA Graph 档数预留显存，大于 60 GiB 的卡至少留 10 GiB。小卡把 chunk 压到 2048，默认值会跟着升高，4090 从 0.704 升到 0.831，这一步比手调 mem_fraction_static 稳。
+3. **按架构选精度**。Hopper 和 Blackwell 用 FP8，走分块 FP8 GEMM。Ampere 没有 FP8 算力，FP8 退成 Marlin 仅权重量化，选 AWQ 更划算。Ada 支持 FP8，但分块 FP8 在 SM89 上落到 Triton 内核，24 GB 的 4090 用 AWQ 两卡更合适。
+4. **单流慢先开 EAGLE3**。AngelSlim 的 1 层草稿只有 1.46 GB，H20 单卡 batch 1 平均从 43 tok/s 提到 74 tok/s，接受长度 1.91[[5]](https://huggingface.co/AngelSlim/Qwen3-32B_eagle3)。代价是每张卡多一份草稿权重和草稿 KV，KV 紧的卡要先算清楚。
+5. **迁到 Qwen3.8-27B，账从 KV token 换成状态槽**。64 层里有 48 层是 Gated DeltaNet，每条请求固定占一块状态，--mamba-full-memory-ratio 决定状态和 KV 怎么分。默认 0.9 给 KV 分得太多，状态槽先用完而 KV 池空着；平衡配比和钉死并发的算法见第 8 章，完整数字与实战在 [SGL-24｜实战｜Qwen3.8-27B：混合 GDN 视觉模型的 SGLang 部署](./24-qwen38-27b-deploy.md)[[6]](https://lmsysorg.mintlify.app/cookbook/autoregressive/Qwen/Qwen3.8-27B)。
 
 ![先算 KV 放得下多少，再选精度和卡数](assets/23-qwen32b-deploy/fig-01.svg)
 
@@ -16,13 +16,13 @@
 
 **📎 与系列其他文档的分工**：显存和带宽的算法见 [SGL-02｜上手｜推理账本：显存、KV 与 Roofline](./02-ledger.md)，CUDA Graph 见 [SGL-09｜原理｜Overlap 调度与 CUDA Graph：把 CPU 开销藏到 GPU 后面](./09-overlap-cudagraph.md)，FP8 和 AWQ 的格式见 [SGL-12｜原理｜量化：FP8、INT4 与 KV 量化怎么选](./12-quantization.md)，EAGLE3 的原理见 [SGL-13｜原理｜投机解码：EAGLE、MTP、NGRAM 怎么选、怎么调](./13-speculative.md)，参数调优的通用做法见 [SGL-17｜实战｜参数调优手册：从日志倒推配置](./17-tuning.md)。本篇只讲部署：一张卡该用哪种精度、几张卡，命令怎么写，数字怎么验。
 
-# 第 1 章 · 部署前先回答的问题
+# 第 1 章：部署前先回答的问题
 
 Qwen3-32B 上线以后，社区里反复出现下面几类问题，每一类在本篇都有对应的小节。
 
 | 现象 | 原因 | 对应小节 |
 |-|-|-|
-| H100 跑 BF16 起得来，但 32K 请求排队 | KV 只剩约 1.8 万 token，放不下一条满长请求 | 2.3、7.1 |
+| H100 跑 BF16 起得来，但 32K 请求排队 | KV 只剩约 18k token，放不下一条满长请求 | 2.3、7.1 |
 | 4090 单卡 AWQ 报 Not enough memory | 默认预留后 KV 预算是负数 | 2.2、7.1 |
 | A100 上 FP8 能跑但不快 | Ampere 没有 FP8 算力，走的是 Marlin 仅权重量化 | 3.1 |
 | FP8 开大 TP 报 not divisible by block_n = 128 | TP 切开后每片不是 128 的整数倍，Qwen3-32B 在 TP8 以内不会撞上，同系列其他尺寸会 | 3.3 |
@@ -34,7 +34,7 @@ Qwen3-32B 上线以后，社区里反复出现下面几类问题，每一类在�
 | 网上 SGLang 和 vLLM 的对比结论相反 | 负载和版本不同，短对话高并发差距在三成以内，长输入和分块 FP8 差距最大 | 6.3 |
 | Qwen3.8-27B 并发上不去，KV 池却很大 | 默认 --mamba-full-memory-ratio 0.9 给 KV 分多了 | 8.2 |
 
-# 第 2 章 · 先算账：一张卡能放多少 token
+# 第 2 章 先算账：一张卡能放多少 token
 
 ## 2.1 模型、KV 和 checkpoint
 
@@ -102,13 +102,13 @@ H100 BF16 单卡那两行说明，80 GB 的卡装下 65 GB 的权重以后，KV 
 
 这张表能拿公开数据对上两处。Spheron 用 vLLM 测过，4090 装得下约 20 GB 的 Qwen3-32B AWQ 权重，默认上下文下 OOM，要把 --max-model-len 压到 2048 才起得来[[7]](https://www.spheron.network/blog/rtx-5090-vs-rtx-4090/)，和表里 4090 单卡 −1.7 GiB 的结论同向。Spheron 的 Qwen3 部署指南说 H100 上 FP8 权重约 32 GB，KV 还剩约 34 GB[[8]](https://www.spheron.network/blog/deploy-qwen3-gpu-cloud/)，表里 H100 FP8 单卡的 KV 预算是 33.5 GiB，约 36 GB，两边差在 SGLang 和 vLLM 预留的口径不同（见 2.4 节）。两处都只能核对量级，最终数字还是看启动日志。
 
-## 2.4 vLLM 怎么做
+## 2.4 vLLM 的做法
 
 vLLM 的思路不同：--gpu-memory-utilization 默认 0.9，启动时实际跑一次最大 batch 的前向，量出激活峰值，剩下的全给 KV[[9]](https://docs.vllm.ai/en/latest/configuration/engine_args.html)。CUDA Graph 抓图发生在 KV 分配之后，能用的只有 0.9 之外那一成余量，小卡上容易在这一步 OOM，这时候加 --enforce-eager 关掉 CUDA Graph，或者调小 --max-num-seqs。Qwen 的 vLLM 文档给 Qwen3 用的工具 parser 是 hermes，思考内容用 --reasoning-parser qwen3 分出来[[10]](https://qwen.readthedocs.io/en/latest/deployment/vllm.html)。
 
 两边的差别落到选卡上：SGLang 先按公式留足 CUDA Graph，再把剩下的给 KV，KV 少一点但起得来。vLLM 量完激活把剩余显存都给 KV，KV 多一点，余量全靠 0.9 那一成。同一张 24 GB 的卡，两个引擎报的 KV 容量差个一两 GiB 是正常的。
 
-# 第 3 章 · 按架构选精度
+# 第 3 章：按架构选精度
 
 ## 3.1 FP8 在每种架构上走哪条内核
 
@@ -154,7 +154,7 @@ FP8 权重按 128×128 分块存缩放，TP 切开以后每一片也要是 128 �
 
 TP4 每片 6400 = 128 × 50，也整除，TP8 每片 3200 = 128 × 25，同样整除。注意力一侧的 Q 投影是 64 × 128 = 8192，TP8 每片 1024，也没问题，所以这个模型 FP8 在 TP8 以内都能切。换到别的模型要先算这一步，中间维度除以 TP 后不是 128 的整数倍，加载就会报错。plan.py 的 fp8_tp_ok 做的就是这个检查。
 
-# 第 4 章 · 启动命令
+# 第 4 章：启动命令
 
 ## 4.1 单卡和两卡
 
@@ -184,7 +184,7 @@ sglang serve Qwen/Qwen3-32B-AWQ --tp 2 \
 
 几个参数在源码里的位置：--mem-fraction-static 在 [schedule.py:27](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/schedule.py#L27)，--chunked-prefill-size 在 [schedule.py:52](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/schedule.py#L52)，--context-length 在 [model.py:110](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/model.py#L110)，--quantization 在 [model.py:177](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/model.py#L177)，--kv-cache-dtype 在 [model.py:197](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/model.py#L197)[[20]](https://docs.sglang.io/docs/advanced_features/server_arguments)。
 
-KV 紧的卡可以加 --kv-cache-dtype fp8_e4m3 把 KV 减半，5090 单卡 AWQ 加 chunk 2048 时 KV 从约 3.7 万 token 涨到约 7.5 万（**估算**）。FP8 KV 对精度有影响，长上下文检索类任务上线前要测[[21]](https://docs.sglang.io/docs/advanced_features/quantized_kv_cache)。
+KV 紧的卡可以加 --kv-cache-dtype fp8_e4m3 把 KV 减半，5090 单卡 AWQ 加 chunk 2048 时 KV 从约 37k token 涨到约 7.5 万（**估算**）。FP8 KV 对精度有影响，长上下文检索类任务上线前要测[[21]](https://docs.sglang.io/docs/advanced_features/quantized_kv_cache)。
 
 ## 4.2 YaRN 和长上下文
 
@@ -214,7 +214,7 @@ Qwen3 的输出里思考过程夹在 think 标签里，工具调用是 Qwen2.5 �
 | 卡型和精度 | TP2：KV token / batch 1 上限 | 两个副本：每份 KV token / 每份 batch 1 上限 | 说明 |
 |-|-|-|-|
 | H100 FP8 | 约 40.4 万 / 195 | 约 13.7 万 / 98 | TP2 每卡权重少 16 GiB，KV 比两份合计多近五成 |
-| A100 80G AWQ | 约 46.4 万 / 207 | 约 19.6 万 / 103 | 单份约 19.6 万 token，够六条 32K 请求 |
+| A100 80G AWQ | 约 46.4 万 / 207 | 约 19.6 万 / 103 | 单份约 196k token，够六条 32K 请求 |
 | RTX 5090 AWQ | 约 12.3 万 / 185 | 约 3.7 万 / 93（chunk 2048） | 单份放不下两条 32K 请求 |
 | RTX 4090 AWQ | 约 8.3 万 / 103（chunk 2048） | 起不来 | 只能 TP2 |
 
@@ -228,7 +228,7 @@ PCIe 上的两张卡，SGLang 的自定义 all-reduce 要求卡间能 P2P，测�
 
 不走 Marlin 的旧 AWQ 内核每流只有约 4.8 tok/s[[27]](https://github.com/vllm-project/vllm/issues/40121)。这是 vLLM 上的报告，SGLang 遇到同样的症状，对应的开关是 [--cuda-graph-max-bs-decode](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/exec_.py#L632) 限制最大档位，或者 [--cuda-graph-bs-decode](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/exec_.py#L643) 直接列出要抓的档位，例如 1 2 4 8。显存小于 35 GiB 的卡，SGLang 默认 decode 图抓到 48（[memory_hook.py:102](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/memory_hook.py#L102)）。
 
-# 第 5 章 · EAGLE3 投机解码
+# 第 5 章：EAGLE3 投机解码
 
 ## 5.1 草稿模型和命令
 
@@ -259,11 +259,11 @@ AngelSlim 在 1 张 H20 上用 vLLM v0.11.2 测的结果，num_speculative_token
 
 ## 5.2 草稿占掉的显存和适用范围
 
-草稿权重每张卡都放一份，TP2 不会切开。草稿也有自己的 KV，SGLang 给目标和草稿一起分 KV 池。H20 FP8 单卡开 EAGLE3，plan.py 按每卡权重 33.3 GiB 算，KV 从约 20.2 万降到约 19.7 万 token，影响很小。H100 FP8 从约 13.7 万降到约 13.2 万（**估算**）。开投机后 decode CUDA Graph 的档数也会变，[--cuda-graph-max-bs-decode](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/exec_.py#L632) 一般不用手动改。
+草稿权重每张卡都放一份，TP2 不会切开。草稿也有自己的 KV，SGLang 给目标和草稿一起分 KV 池。H20 FP8 单卡开 EAGLE3，plan.py 按每卡权重 33.3 GiB 算，KV 从约 20.2 万降到约 197k token，影响很小。H100 FP8 从约 13.7 万降到约 13.2 万（**估算**）。开投机后 decode CUDA Graph 的档数也会变，[--cuda-graph-max-bs-decode](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/exec_.py#L632) 一般不用手动改。
 
 投机解码换的是单流延迟。并发上来以后，GPU 本来就在满负荷算大 batch，草稿多出的前向和被拒的 token 都是额外开销，吞吐可能反而下降。实际做法是按并发分两套配置：交互式、低并发的服务开 EAGLE3，离线批量、高并发的服务关掉。中间地带用第 6 章的压测脚本两套各扫一遍，看交叉点落在多少并发。
 
-# 第 6 章 · 性能：官方基准和自己怎么测
+# 第 6 章 性能：官方基准与自测方法
 
 ## 6.1 Qwen 官方的 H20 基准
 
@@ -308,7 +308,7 @@ PORT=30000 OUT=results ./bench.sh
 
 Spheron 给 H100 FP8 单流列的是 65 到 80 tok/s，并注明是 2026 年 vLLM 的估算[[8]](https://www.spheron.network/blog/deploy-qwen3-gpu-cloud/)，按 98 的上限折算是六到八成，可以当作新版本能接近的上沿。
 
-拿自己的数字对照时，1 并发达到理论上限的四成以上算正常。低于两成，先看启动日志里 FP8 是不是走了 DeepGEMM、CUDA Graph 有没有抓上。并发往上扫，输出吞吐应该近似线性增长，直到 ITL 明显变长或 KV 池打满，日志里出现请求排队。拐点所在的并发，就是这张卡在这组输入输出长度下的合理上限。
+拿自己的数字对照时，1 并发达到理论上限的四成以上算正常。低于两成，先看启动日志里 FP8 是不是走了 DeepGEMM、CUDA Graph 有没有抓上。并发往上扫，输出吞吐应该近似线性增长，直到 ITL 明显变长或 KV 池用满，日志里出现请求排队。拐点所在的并发，就是这张卡在这组输入输出长度下的合理上限。
 
 ## 6.3 公开的跨引擎数据
 
@@ -331,7 +331,7 @@ GPUStack 单卡这组 SGLang 的平均 TPOT 却最低，1000 条请求一次发�
 
 落到选型上，这张表只能看方向。短对话高并发，三家的差距在三成以内，精度和卡数的影响更大，GPUStack 的优化汇总里换引擎带来 13%，换 FP8 带来 51%。长输入和 Hopper 上的分块 FP8，SGLang 有过明显优势，要用当前版本复测。真要比，就在同一台机器上用同一份数据、同样的输出长度各跑一遍，每轮计时前清前缀缓存。sglang.benchmark.serving 也能压 vLLM，写 --backend vllm 即可，清缓存时它对 vLLM 调的是开发模式下的 /reset_prefix_cache（[serving.py:1014](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/benchmark/serving.py#L1014)），两边用的是同一个客户端。
 
-# 第 7 章 · 选卡和上线验证
+# 第 7 章：选卡和上线验证
 
 ## 7.1 用 plan.py 选卡
 
@@ -363,7 +363,7 @@ Qwen 官方 H20 实测（0.4.6.post1，batch 1）：46.17 tok/s
 
 各卡型跑一遍 choose 的结果：
 
-| 卡型 | 架构 / 显存 / 带宽 | 选择 | mem_fraction | KV token | batch 1 上限 |
+| 卡型 | 架构、显存与带宽 | 选择 | mem_fraction | KV token | batch 1 上限 |
 |-|-|-|-|-|-|
 | B200 | SM100 / 180 GB / 8.0 TB/s | FP8 TP1 | 0.854 | 约 49.3 万 | 233 |
 | H200、H20 141G | SM90 / 141 GB / 4.8 TB/s | FP8 TP1 | 0.903 | 约 38.5 万 | 140 |
@@ -377,7 +377,7 @@ Qwen 官方 H20 实测（0.4.6.post1，batch 1）：46.17 tok/s
 | RTX 4090 | SM89 / 24 GB / 1.0 TB/s | AWQ TP2，chunk 2048 | 0.826 | 约 8.3 万 | 103 |
 | RTX 3090 | SM86 / 24 GB / 0.94 TB/s | AWQ TP2，chunk 2048 | 0.826 | 约 8.3 万 | 97 |
 
-表里的容量和上限都是**估算**。L40S 选了 AWQ：它支持 FP8，但 48 GB 放下 32 GiB 的 FP8 权重后 KV 只剩约 5.3 GiB、2.2 万 token，不到目标，FP8 内核在 SM89 上又是 Triton，AWQ 单卡更合适。5090 单卡 AWQ 加 chunk 2048 只有约 3.7 万 token，choose 宁可加卡也不先动 KV 精度，所以落到 FP8 两卡。愿意接受 FP8 KV 的，5090 单卡 AWQ 加 --kv-cache-dtype fp8_e4m3 能到约 7.5 万 token，省一张卡。
+表里的容量和上限都是**估算**。L40S 选了 AWQ：它支持 FP8，但 48 GB 放下 32 GiB 的 FP8 权重后 KV 只剩约 5.3 GiB、22k token，不到目标，FP8 内核在 SM89 上又是 Triton，AWQ 单卡更合适。5090 单卡 AWQ 加 chunk 2048 只有约 37k token，choose 宁可加卡也不先动 KV 精度，所以落到 FP8 两卡。愿意接受 FP8 KV 的，5090 单卡 AWQ 加 --kv-cache-dtype fp8_e4m3 能到约 75k token，省一张卡。
 
 昇腾 NPU 上 SGLang 也有 Qwen3-32B 的部署教程，BF16 权重 65.54 GB，W8A8 量化后 42.77 GB[[34]](https://docs.sglang.io/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_32b)。内核和显存公式都和 CUDA 不同，plan.py 不覆盖，按教程的参数起。
 
@@ -389,7 +389,7 @@ Qwen 官方 H20 实测（0.4.6.post1，batch 1）：46.17 tok/s
 | 个人或小团队，消费级卡 | 两张 4090 AWQ，chunk 2048 | 两张 5090 FP8 | 单张 4090 AWQ |
 | 长文档 131K | H200 FP8 单卡加 YaRN | A100 80G AWQ 加 YaRN，并发很低 | 24 GB 卡 |
 
-消费级卡能对上的公开数据不多。Spheron 用 vLLM 在单张 5090 上跑 AWQ，吞吐约 1100 tok/s，显存占用约 22 GB，同样的配置 4090 约 650 tok/s，但默认上下文下 OOM，被标为不推荐[[7]](https://www.spheron.network/blog/rtx-5090-vs-rtx-4090/)。页面没有写并发和输入输出长度，只能说明 5090 单卡 AWQ 起得来，和上表 5090 AWQ 单卡约 3.7 万 token 的估算不矛盾。
+消费级卡能对上的公开数据不多。Spheron 用 vLLM 在单张 5090 上跑 AWQ，吞吐约 1100 tok/s，显存占用约 22 GB，同样的配置 4090 约 650 tok/s，但默认上下文下 OOM，被标为不推荐[[7]](https://www.spheron.network/blog/rtx-5090-vs-rtx-4090/)。页面没有写并发和输入输出长度，只能说明 5090 单卡 AWQ 起得来，和上表 5090 AWQ 单卡约 37k token 的估算不矛盾。
 
 ## 7.2 起服务，核对日志
 
@@ -406,7 +406,7 @@ Qwen 官方 H20 实测（0.4.6.post1，batch 1）：46.17 tok/s
 
 压测时再看 decode 日志（[Decode batch](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler_components/metrics_reporter.py#L963)），每隔一段打一行 #running-req、token usage 和 #queue-req。SGLang 的调参文档给了两条判据：token usage 大于 0.9 说明 KV 池用满了，#queue-req 在 100 到 2000 之间算健康[[35]](https://docs.sglang.io/docs/advanced_features/hyperparameter_tuning)。
 
-token usage 低于 0.9 而 #queue-req 大于 0，说明调度预留得太保守，把 --schedule-conservativeness（[schedule.py:139](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/schedule.py#L139)，默认 1.0）调到 0.3。日志里反复出现 KV cache pool is full. Retract requests（[scheduler.py:4591](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler.py#L4591)），说明放进来的请求太多，跑到一半被撤回，往 1.3 调。24 GB 卡两卡 TP2 只有约 8.3 万 token，撤回比大卡常见。
+token usage 低于 0.9 而 #queue-req 大于 0，说明调度预留得太保守，把 --schedule-conservativeness（[schedule.py:139](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/schedule.py#L139)，默认 1.0）调到 0.3。日志里反复出现 KV cache pool is full. Retract requests（[scheduler.py:4591](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler.py#L4591)），说明放进来的请求太多，跑到一半被撤回，往 1.3 调。24 GB 卡两卡 TP2 只有约 83k token，撤回比大卡常见。
 
 ## 7.3 冒烟测试
 
@@ -423,7 +423,7 @@ python3 smoke.py --url http://127.0.0.1:30000
 
 开思考那一项 reasoning_content 的字数每次都不一样，非零就行。三项都过，再用 bench.sh 压测。
 
-# 第 8 章 · 迁到 Qwen3.8-27B：KV 账变成状态槽账
+# 第 8 章 迁到 Qwen3.8-27B：KV 账变成状态槽账
 
 ## 8.1 结构上变了什么
 
@@ -435,7 +435,7 @@ Qwen3.8-27B 在 SGLang 里是 [Qwen3_5ForConditionalGeneration](https://github.c
 
 这样显存就分成了两个池：KV 池按 token 算，状态池按请求算。KV 池再大，状态槽用完了新请求也进不来。vLLM 用混合 KV 缓存管理器处理同一个问题，按层类型分组管理[[36]](https://docs.vllm.ai/en/latest/design/hybrid_kv_cache_manager.html)，SGLang 则用一个配比参数决定两个池各占多少。
 
-## 8.2 配比怎么算
+## 8.2 配比的计算方法
 
 这个参数是 --mamba-full-memory-ratio，定义在 [schedule.py:220](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/schedule.py#L220)，默认 0.9。SGLang 在 [\_calculate_mamba_ratio](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/kv_cache_configurator.py#L3062) 读取它，在 [kv_cache_configurator.py:3352](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/kv_cache_configurator.py#L3352) 把权重以外的剩余显存按 r ÷（1 + r） 分给状态池，剩下的给 KV 池。
 
@@ -455,21 +455,21 @@ checkpoint 按张量核代际选而不是只看显存：Blackwell 用 NVFP4，Ho
 
 这一章只把迁模型的账算清楚，Qwen3.8-27B 完整的部署实战，包括两本显存池的配比钉死、按张量核代际选 checkpoint、5090 和 DGX Spark 的实测值、视觉与工具解析器、MTP 与 DSpark/DFlash2 的取舍、HiCache 在混合模型上的未修问题，独立成篇，见 [SGL-24｜实战｜Qwen3.8-27B：混合 GDN 视觉模型的 SGLang 部署](./24-qwen38-27b-deploy.md)。
 
-# 第 9 章 · 踩坑和看法
+# 第 9 章：踩坑和看法
 
 ## 9.1 踩坑记录
 
-> 💡 **踩过的坑**：**H100 BF16 单卡能起，但 32K 请求一直排队。**现象是服务正常，短请求很快，长请求进不来。原因是 KV 只有约 1.8 万 token，一条 32K 请求的 KV 就超了，调度器只能等。现在的做法是 H100 一律 FP8 单卡或 BF16 两卡，起服务后先看 max_total_num_tokens 是否大于 context-length。
+> 💡 **踩过的坑**：**H100 BF16 单卡能起，但 32K 请求一直排队**。现象是服务正常，短请求很快，长请求进不来。原因是 KV 只有约 18k token，一条 32K 请求的 KV 就超了，调度器只能等。现在的做法是 H100 一律 FP8 单卡或 BF16 两卡，起服务后先看 max_total_num_tokens 是否大于 context-length。
 
-> 💡 **踩过的坑**：**4090 单卡 AWQ 报 Not enough memory，加大 mem_fraction_static 后又在抓图时 OOM。**原因是默认预留 7.1 GiB 加 18 GiB 权重已经超出可用显存，手动把 mem_fraction_static 调到 0.88，KV 有了约 1 万 token，CUDA Graph 的余量又不够。现在的做法是单卡不跑，两卡 AWQ 加 --chunked-prefill-size 2048，让 SGLang 自己重算默认值。
+> 💡 **踩过的坑**：**4090 单卡 AWQ 报 Not enough memory，加大 mem_fraction_static 后又在抓图时 OOM**。原因是默认预留 7.1 GiB 加 18 GiB 权重已经超出可用显存，手动把 mem_fraction_static 调到 0.88，KV 有了约 10k token，CUDA Graph 的余量又不够。现在的做法是单卡不跑，两卡 AWQ 加 --chunked-prefill-size 2048，让 SGLang 自己重算默认值。
 
-> 💡 **踩过的坑**：**A100 上换了 FP8 checkpoint，速度比 AWQ 还慢。**启动日志有一行 FP8 不被原生支持的警告，很容易被忽略。Ampere 上 FP8 是 Marlin 仅权重量化，计算用 BF16，权重又比 AWQ 大近一倍。现在的做法是 Ampere 只用 AWQ，日志里确认 awq_marlin 那一行。
+> 💡 **踩过的坑**：**A100 上换了 FP8 checkpoint，速度比 AWQ 还慢**。启动日志有一行 FP8 不被原生支持的警告，很容易被忽略。Ampere 上 FP8 是 Marlin 仅权重量化，计算用 BF16，权重又比 AWQ 大近一倍。现在的做法是 Ampere 只用 AWQ，日志里确认 awq_marlin 那一行。
 
-> 💡 **踩过的坑**：**为了支持长文档全局开了 YaRN，短对话的评测分掉了。**静态 YaRN 对所有长度都缩放位置编码。现在的做法是长文档和普通对话分两套服务，普通服务不开 YaRN，长文档服务按实际最大长度选 factor 2.0 或 4.0。
+> 💡 **踩过的坑**：**为了支持长文档全局开了 YaRN，短对话的评测分掉了**。静态 YaRN 对所有长度都缩放位置编码。现在的做法是长文档和普通对话分两套服务，普通服务不开 YaRN，长文档服务按实际最大长度选 factor 2.0 或 4.0。
 
-> 💡 **踩过的坑**：**高并发压测时 EAGLE3 版本的吞吐比关掉投机还低。**32 并发以上 GPU 已经算满，草稿前向和被拒的 token 都是浪费。现在的做法是交互服务开、批量服务关，用 bench.sh 两套配置各扫一遍找交叉点。
+> 💡 **踩过的坑**：**高并发压测时 EAGLE3 版本的吞吐比关掉投机还低**。32 并发以上 GPU 已经算满，草稿前向和被拒的 token 都是浪费。现在的做法是交互服务开、批量服务关，用 bench.sh 两套配置各扫一遍找交叉点。
 
-> 💡 **踩过的坑**：**迁到 Qwen3.8-27B 后 KV 池显示一百多万 token，并发却只有三十几。**日志里没有任何报错。原因是默认 --mamba-full-memory-ratio 0.9 给状态池分得太少。现在的做法是按 8.2 节的公式算平衡值，或者直接写 --max-mamba-cache-size，起服务后核对 max_running_requests。
+> 💡 **踩过的坑**：**迁到 Qwen3.8-27B 后 KV 池显示一百多万 token，并发却只有三十几**。日志里没有任何报错。原因是默认 --mamba-full-memory-ratio 0.9 给状态池分得太少。现在的做法是按 8.2 节的公式算平衡值，或者直接写 --max-mamba-cache-size，起服务后核对 max_running_requests。
 
 ## 9.2 我们的看法
 
@@ -479,7 +479,7 @@ Qwen3-32B 的部署难点在 KV。32B 的权重在 FP8 和 AWQ 下都只有二�
 
 Qwen3.8-27B 换了一种算账方式。混合架构下 KV 便宜了，状态槽成了新的稀缺资源，默认配比对很多负载并不合适，而且出问题时没有报错。往后混合架构的模型会越来越多，部署这类模型，先问每条请求固定占多少显存，再问每个 token 占多少。
 
-# 第 10 章 · 上线前核对
+# 第 10 章：上线前核对
 
 > 📌 **上线前逐条核对**
 > - 用 plan.py 或按 2.3 节算过每卡权重和 KV 预算，KV token 数至少放得下两条满长请求
@@ -497,7 +497,7 @@ Qwen3.8-27B 换了一种算账方式。混合架构下 KV 便宜了，状态槽�
 > - 跨引擎对比用同一台机器、同一份数据和输出长度，每轮计时前清了前缀缓存
 > - 对外报的数字注明了卡型、精度、TP、输入输出长度和是否开投机
 
-> 🔑 <p><b>学到的</b>：Qwen3-32B 的权重 FP8 约 32 GiB、AWQ 约 18 GiB，KV 每 token 256 KiB。SGLang 默认按 chunk 和 CUDA Graph 档数预留显存，大卡至少留 10 GiB，H100 跑 BF16 单卡 KV 只剩约 1.8 万 token。Hopper 和 Blackwell 用 FP8 单卡，H20 96G 约 20 万 token。Ampere 上 FP8 退成仅权重量化，用 AWQ。24 GB 卡用 AWQ 两卡，把 chunk 压到 2048 让默认值从 0.704 升到 0.826，约 8.3 万 token。两张卡单卡也装得下时，可以用 --dp-size 2 起两个副本代替 TP2。parser 用 qwen3 和 qwen25，YaRN 只在需要时开。EAGLE3 草稿 1.46 GB，H20 batch 1 从 43 提到 74 tok/s，高并发时关掉。公开的跨引擎数据里，短对话高并发三家差距在三成以内，自己比要同负载、清前缀缓存。迁到 Qwen3.8-27B，KV 每 token 降到 32.8 KB，但每条请求固定占一块状态，--mamba-full-memory-ratio 要按（S + D）× 状态字节 ÷（L × KV 字节）重算，钉并发时 pin 只乘 S 不乘 D；配比数字和完整实战见第 8 章与 [SGL-24｜实战｜Qwen3.8-27B：混合 GDN 视觉模型的 SGLang 部署](./24-qwen38-27b-deploy.md)。</p>
+> 🔑 <p>**学到的**：Qwen3-32B 的权重 FP8 约 32 GiB、AWQ 约 18 GiB，KV 每 token 256 KiB。SGLang 默认按 chunk 和 CUDA Graph 档数预留显存，大卡至少留 10 GiB，H100 跑 BF16 单卡 KV 只剩约 18k token。Hopper 和 Blackwell 用 FP8 单卡，H20 96G 约 200k token。Ampere 上 FP8 退成仅权重量化，用 AWQ。24 GB 卡用 AWQ 两卡，把 chunk 压到 2048 让默认值从 0.704 升到 0.826，约 83k token。两张卡单卡也装得下时，可以用 --dp-size 2 起两个副本代替 TP2。parser 用 qwen3 和 qwen25，YaRN 只在需要时开。EAGLE3 草稿 1.46 GB，H20 batch 1 从 43 提到 74 tok/s，高并发时关掉。公开的跨引擎数据里，短对话高并发三家差距在三成以内，自己比要同负载、清前缀缓存。迁到 Qwen3.8-27B，KV 每 token 降到 32.8 KB，但每条请求固定占一块状态，--mamba-full-memory-ratio 要按（S + D）× 状态字节 ÷（L × KV 字节）重算，钉并发时 pin 只乘 S 不乘 D；配比数字和完整实战见第 8 章与 [SGL-24｜实战｜Qwen3.8-27B：混合 GDN 视觉模型的 SGLang 部署](./24-qwen38-27b-deploy.md)。</p>
 
 这一篇和 [SGL-22｜实战｜DeepSeek-V4.1-Flash：消费级显卡与 H20 上的 SGLang 部署](./22-dsv41-deploy.md) 是一对：那一篇的 DeepSeek-V4.1-Flash 是 510 GB 的 MoE，难点在权重放不下，要拆到主机内存和 NVMe。Qwen3-32B 的权重几乎哪里都放得下，难点在剩下的 KV 够不够。两篇的做法相同，先按访问模式拆显存，再按卡型分档，最后用日志和压测验证。量化格式本身的原理回到 [SGL-12｜原理｜量化：FP8、INT4 与 KV 量化怎么选](./12-quantization.md) 看。
 

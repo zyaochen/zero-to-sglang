@@ -1,6 +1,6 @@
 # SGL-14｜原理｜HiCache：显存、主机内存、远端存储三层 KV 缓存
 
-> 🎯 **遇到的问题**：Llama-3.1-8B 单卡 H100，KV 池装得下 41.5 万 token，每个 token 的 KV 占 128 KiB。80 个会话轮流来，每轮各追加 2048 token，到第 10 轮所有上下文合计 164 万 token，是显存池的 3.9 倍。
+> 🎯 **遇到的问题**：Llama-3.1-8B 单卡 H100，KV 池装得下 415k token，每个 token 的 KV 占 128 KiB。80 个会话轮流来，每轮各追加 2048 token，到第 10 轮所有上下文合计 1.64M token，是显存池的 3.9 倍。
 >
 > 只用显存，RadixAttention 的命中率从第 3 轮起一路往下掉，最后两轮只剩 4%，整段 prefill 算了 318 秒。加一个 2 倍显存大小的主机内存池，write_through 下是 235 秒，write_back 下是 188 秒。
 >
@@ -14,13 +14,13 @@
 >
 > **代码**：[zero-to-sglang/14-hicache](../14-hicache)。hicache_sim.py 算四个模型的重算和搬运代价、回本前缀长度和逐层流水时延，用按页模拟的 TierSim 实现 GPU、主机、L3 三层和三种写回策略，另带多轮负载、预取停止策略和 L3 键名。resolve_sim.py 移植 HiCache 参数的解析链和主机池大小算法。只用标准库，行号按主干 8fabf5e 核对。
 
-# 导读 · 结论先行
+# 导读：结论先行
 
-1. **三层用一棵 radix 树管。**树上每个节点记着自己的 KV 在显存（device_value）、主机内存（host_value）里各有没有一份；L3 不挂在树上，按页哈希寻址。请求来了先沿树走，拿显存前缀，再拿主机前缀（要 H2D 搬回），剩下的问 L3。L1 和 L2 是单个实例私有的，只有 L3 能跨实例、跨节点共享。
-2. **写回策略决定主机池的有效容量。**write_through 命中 1 次就把页备份到主机，selective 要 2 次，write_back 只在页被挤出显存时才写。主机池只能淘汰已经离开显存的页，所以 write_through 下主机池有一份是显存的镜像，在这个模型的容量口径里有效容量约等于 max（显存，主机），ratio 1 没有额外命中收益；write_back 的有效容量接近显存加主机，代价是淘汰路径上要同步等 D2H。
-3. **搬回来要和计算重叠。**H2D 按层拷，第 i 层算的时候拷第 i+1 层，主机命中的代价接近 max（搬运，计算）。L3 的预取在请求排队时就开始，排队时间越长，盖住的越多；排到它时还没拉完，按 best_effort、timeout、wait_complete 三种策略决定等不等。
-4. **值不值得搬，看每 token 的两个数。**重算一个 token 约是 2 × 激活参数 ÷（算力 × MFU）加注意力项，搬运一个 token 是 KV 字节数 ÷ 链路带宽。这两个数只算纯带宽和纯算力，没算存储首包、排队和 kernel launch 这类固定开销：固定开销按整条请求收一次，前缀越短占比越大，所以下面的回本长度是固定开销取 0 时、长前缀下的渐近结论，一页以内的超短前缀要把固定开销加进来再比（配套脚本可以用 --fixed-ms 代入实测首包重算）。按这个纯边际模型，PCIe Gen5 的 L2 每 token 代价比重算小十倍以上，四个模型在 64 token 页粒度以上的回本长度都为 0，但这不是「开了就稳赚」的线上承诺。每节点 40 GiB/s 的 3FS 被 8 个 rank 平分后，稠密模型上仍然划算，DeepSeek-V3 这种 FP8、激活参数少的 MoE 要前缀长于 7424 token 才回本。本地 NVMe 平分后要几万到二十几万 token。
-5. **默认值有几处要改。**预取 timeout 默认按每 1K token 给 0.25 秒，32K 前缀就是 9 秒，而重算整段只要 0.94 秒。--hicache-size 按每个 rank 算、单位是 1e9 字节。主机内存不够时 auto-sizing 会把 ratio 悄悄降到 1 以下。文件后端默认写本机的 /tmp/hicache，谈不上共享。官方的设计文档和最佳实践文档里各有一处和代码不一致，5.2 节点出来。
+1. **三层用一棵 radix 树管**。树上每个节点记着自己的 KV 在显存（device_value）、主机内存（host_value）里各有没有一份；L3 不挂在树上，按页哈希寻址。请求来了先沿树走，拿显存前缀，再拿主机前缀（要 H2D 搬回），剩下的问 L3。L1 和 L2 是单个实例私有的，只有 L3 能跨实例、跨节点共享。
+2. **写回策略决定主机池的有效容量**。write_through 命中 1 次就把页备份到主机，selective 要 2 次，write_back 只在页被挤出显存时才写。主机池只能淘汰已经离开显存的页，所以 write_through 下主机池有一份是显存的镜像，在这个模型的容量口径里有效容量约等于 max（显存，主机），ratio 1 没有额外命中收益；write_back 的有效容量接近显存加主机，代价是淘汰路径上要同步等 D2H。
+3. **搬回来要和计算重叠**。H2D 按层拷，第 i 层算的时候拷第 i+1 层，主机命中的代价接近 max（搬运，计算）。L3 的预取在请求排队时就开始，排队时间越长，盖住的越多；排到它时还没拉完，按 best_effort、timeout、wait_complete 三种策略决定等不等。
+4. **值不值得搬，看每 token 的两个数**。重算一个 token 约是 2 × 激活参数 ÷（算力 × MFU）加注意力项，搬运一个 token 是 KV 字节数 ÷ 链路带宽。这两个数只算纯带宽和纯算力，没算存储首包、排队和 kernel launch 这类固定开销：固定开销按整条请求收一次，前缀越短占比越大，所以下面的回本长度是固定开销取 0 时、长前缀下的渐近结论，一页以内的超短前缀要把固定开销加进来再比（配套脚本可以用 --fixed-ms 代入实测首包重算）。按这个纯边际模型，PCIe Gen5 的 L2 每 token 代价比重算小十倍以上，四个模型在 64 token 页粒度以上的回本长度都为 0，但这不是「开了就稳赚」的线上承诺。每节点 40 GiB/s 的 3FS 被 8 个 rank 平分后，稠密模型上仍然划算，DeepSeek-V3 这种 FP8、激活参数少的 MoE 要前缀长于 7424 token 才回本。本地 NVMe 平分后要几万到二十几万 token。
+5. **默认值有几处要改**。预取 timeout 默认按每 1K token 给 0.25 秒，32K 前缀就是 9 秒，而重算整段只要 0.94 秒。--hicache-size 按每个 rank 算、单位是 1e9 字节。主机内存不够时 auto-sizing 会把 ratio 悄悄降到 1 以下。文件后端默认写本机的 /tmp/hicache，谈不上共享。官方的设计文档和最佳实践文档里各有一处和代码不一致，5.2 节点出来。
 
 ![HiCache 三层：一棵 radix 树管三层位置，四条数据流各走各的通道](assets/14-hicache/fig-01.svg)
 
@@ -28,7 +28,7 @@
 
 **📎 与系列其他文档的分工**：本篇讲 GPU 显存之外的两层 KV：主机内存和远端存储。每 token 的 KV 字节数和 KV 池大小怎么算，见 [SGL-02｜上手｜推理账本：显存、KV 与 Roofline](./02-ledger.md)。KV 池、页表、page size，见 [SGL-07｜原理｜内存池与页表：req_to_token、token_to_kv 与 page size](./07-memory-pool.md)。radix 树的匹配、插入、LRU 淘汰，见 [SGL-08｜原理｜RadixAttention：基数树的匹配、插入、加锁与驱逐](./08-radix-attention.md)，这一篇在它上面加两层。TTFT 怎么压测，见 [SGL-03｜上手｜指标与压测：TTFT、TPOT、ITL 与 goodput](./03-bench.md)。KV 量化以后每 token 字节数减半，搬运代价跟着减半，见 [SGL-12｜原理｜量化：FP8、INT4 与 KV 量化怎么选](./12-quantization.md)。
 
-# 第 1 章 · 问题：显存装不下的前缀，存起来还是重算
+# 第 1 章 问题：显存装不下的前缀，存起来还是重算
 
 线上常见的情形：
 
@@ -58,13 +58,13 @@
 | 哪条链路比重算便宜，前缀多长才回本 | 2.8、4.1 |
 | 参数被改写、启动失败 | 4.5 |
 
-# 第 2 章 · 原理：三层怎么放，什么时候搬，搬回来值不值
+# 第 2 章 原理：三层组织、搬运时机与回本模型
 
-## 2.1 为什么要分层：前缀的工作集远大于显存
+## 2.1 分层动机：前缀工作集远大于显存
 
-[SGL-08｜原理｜RadixAttention：基数树的匹配、插入、加锁与驱逐](./08-radix-attention.md) 讲过，RadixAttention 把算过的 KV 按前缀组织成一棵树，新请求和老请求共享的前缀直接复用。它的上限是显存：KV 池满了，LRU 把最久没用的叶子淘汰掉，被淘汰的前缀下次来只能重算。Llama-3.1-8B 每 token 的 KV 是 32 层 × 8 个 KV 头 × 128 维 × 2（K 和 V）× 2 字节 = 128 KiB，一张 H100 扣掉权重和激活后能放 41.5 万 token，也就是 12 个 32K 上下文的会话。多轮对话、编程 Agent、带长系统提示词的 RAG，活跃会话的前缀加起来常常是这个数的几倍到几十倍。
+[SGL-08｜原理｜RadixAttention：基数树的匹配、插入、加锁与驱逐](./08-radix-attention.md) 讲过，RadixAttention 把算过的 KV 按前缀组织成一棵树，新请求和老请求共享的前缀直接复用。它的上限是显存：KV 池满了，LRU 把最久没用的叶子淘汰掉，被淘汰的前缀下次来只能重算。Llama-3.1-8B 每 token 的 KV 是 32 层 × 8 个 KV 头 × 128 维 × 2（K 和 V）× 2 字节 = 128 KiB，一张 H100 扣掉权重和激活后能放 415k token，也就是 12 个 32K 上下文的会话。多轮对话、编程 Agent、带长系统提示词的 RAG，活跃会话的前缀加起来常常是这个数的几倍到几十倍。
 
-轮询式的多轮负载对 LRU 尤其不友好。80 个会话轮流来，一个会话两次出现之间，隔着其余 79 个会话这一轮新写入的 KV。总上下文没超过缓存容量时，命中率随轮次上升，第 k 轮的上限是 (k − 1) ÷ k，因为只有新追加的那 2048 个 token 要算；一旦超过容量，LRU 每次淘汰的恰好是最久没出现、也就是下一个要来的那个会话，命中率断崖式下降。4.2 节的模拟里，只用显存时第 3 轮总上下文 49 万 token 刚超过 41.5 万的池子，命中率从 50% 掉到 48%，之后一路掉到 4%。
+轮询式的多轮负载对 LRU 尤其不友好。80 个会话轮流来，一个会话两次出现之间，隔着其余 79 个会话这一轮新写入的 KV。总上下文没超过缓存容量时，命中率随轮次上升，第 k 轮的上限是 (k − 1) ÷ k，因为只有新追加的那 2048 个 token 要算；一旦超过容量，LRU 每次淘汰的恰好是最久没出现、也就是下一个要来的那个会话，命中率断崖式下降。4.2 节的模拟里，只用显存时第 3 轮总上下文 490k token 刚超过 41.5 万的池子，命中率从 50% 掉到 48%，之后一路掉到 4%。
 
 解决办法是加容量。主机内存比显存大一个数量级而且便宜：一台 8 卡 H100 机器的显存是 640 GB，内存常配 1 到 2 TB；分布式存储再大两个数量级。CachedAttention 在 2024 年系统地做了这件事：多轮对话的 KV 存到主机内存和 SSD 组成的层级里，加载按层预取、保存异步执行，TTFT 降了 87%，prefill 吞吐提高 7.8 倍[[2]](https://arxiv.org/abs/2403.19708)。
 
@@ -100,7 +100,7 @@ ratio 2 时多出一倍容量。write_back 下，主机池只装被挤出来的�
 
 ## 2.4 加载：按层搬回，和计算重叠
 
-调度器决定让一条主机命中的请求进 batch 时，init_load_back 调 load_back[（unified_radix_cache.py:1881）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/unified_radix_cache.py#L1881)：先锁住这条路径，在显存池里分配同样多的槽位，把「主机下标 → 显存下标」包成一个 CacheOperation 放进 load_queue[（cache_controller.py:928）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/cache_controller.py#L928)。这一步只登记，不拷贝。拷贝在 forward 开始前由 start_loading 发起[（:1028）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/cache_controller.py#L1028)：这一批所有请求的加载合并成一个操作，提交到一条单独的 H2D stream 上，每拷完一层记一个 CUDA event。
+调度器决定让一条主机命中的请求进 batch 时，init_load_back 调 load_back[（unified_radix_cache.py:1881）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/unified_radix_cache.py#L1881)：先锁住这条路径，在显存池里分配同样多的槽位，把主机下标到显存下标的映射包成一个 CacheOperation 放进 load_queue[（cache_controller.py:928）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/cache_controller.py#L928)。这一步只登记，不拷贝。拷贝在 forward 开始前由 start_loading 发起[（:1028）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/cache_controller.py#L1028)：这一批所有请求的加载合并成一个操作，提交到一条单独的 H2D stream 上，每拷完一层记一个 CUDA event。
 
 计算那一侧的同步点藏在 KV 池的 get_key_buffer 里[（memory_pool.py:2852）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/memory_pool.py#L2852)。注意力后端每次取第 i 层的 K、V，都会先调 LayerDoneCounter.wait_until(i)[（cache_controller.py:102）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/cache_controller.py#L102)，让计算 stream 等第 i 层的 event，前面几层已经到了的不用等。
 
@@ -164,9 +164,9 @@ extra_key 由调用方填，用了 LoRA 时 lora_id 会拼到 extra_key 后面[�
 
 哈希链里没有模型、并行度这些信息，它们由后端拼进最终的键。拿文件后端说，键是「页哈希_模型名_tp_rank_tp_size.bin」，开了 PP 再加上 pp_size 和 pp_rank；MLA 模型每个 rank 的 KV 都是整份，键里不带 TP[（hicache_storage.py:728）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/hicache_storage.py#L728)。由此有三个推论：
 
-- **换 TP，MHA 的缓存全部作废。**MHA 按 KV 头切在各 rank 上，TP 4 的一页和 TP 8 的一页内容不同，键也不同。要让不同 TP 的实例共享，mooncake 后端可以配 page_head 布局加 extra config 里的 tp_lcm_size，按所有 TP 的最小公倍数切头，键在不同 TP 之间可复用[[10]](https://docs.sglang.io/docs/advanced_features/hicache_best_practices)。
-- **MLA 只有一个 rank 写。**is_storage_writer 在 MLA 上只对 tp_rank 0 返回真[（:69）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/hicache_storage.py#L69)，其余 rank 跳过写回，读的时候各 rank 都去拉同一份。MLA 每个 rank 都持有整份 KV，如果每个 rank 都写，L3 里同一页会被写 TP 遍，这一条把写流量压回到一份。
-- **换权重不换路径，会命中旧的 KV。**键里只有模型名，没有权重版本。同一个路径下替换了微调后的权重，L3 里旧权重算出的 KV 照样会命中，输出悄悄变差。发版时换一个 cache_salt 或换一个存储目录、存储前缀。
+- **换 TP，MHA 的缓存全部作废**。MHA 按 KV 头切在各 rank 上，TP 4 的一页和 TP 8 的一页内容不同，键也不同。要让不同 TP 的实例共享，mooncake 后端可以配 page_head 布局加 extra config 里的 tp_lcm_size，按所有 TP 的最小公倍数切头，键在不同 TP 之间可复用[[10]](https://docs.sglang.io/docs/advanced_features/hicache_best_practices)。
+- **MLA 只有一个 rank 写**。is_storage_writer 在 MLA 上只对 tp_rank 0 返回真[（:69）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/hicache_storage.py#L69)，其余 rank 跳过写回，读的时候各 rank 都去拉同一份。MLA 每个 rank 都持有整份 KV，如果每个 rank 都写，L3 里同一页会被写 TP 遍，这一条把写流量压回到一份。
+- **换权重不换路径，会命中旧的 KV**。键里只有模型名，没有权重版本。同一个路径下替换了微调后的权重，L3 里旧权重算出的 KV 照样会命中，输出悄悄变差。发版时换一个 cache_salt 或换一个存储目录、存储前缀。
 
 文件后端默认写本机的 /tmp/hicache，可以用环境变量 SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR 改到别处[（:728）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/hicache_storage.py#L728)，它只在同一台机器的实例之间共享，而且 SGLang 不管淘汰，写满了磁盘就停在那里，适合做功能验证。
 
@@ -176,9 +176,9 @@ extra_key 由调用方填，用了 LoRA 时 lora_id 会拼到 extra_key 后面[�
 
 主机池的大小经过四步才定下来，每一步都可能让它比预想的小。
 
-1. **定 ratio 的默认值。**没写 --hicache-ratio 时，cache 模式取 2，buffer_only 取 1.2，decode 实例先留空[（hicache_hook.py:100）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/hicache_hook.py#L100)。只要显式写了 ratio 或 --hicache-size，--hicache-host-memory-fraction 就被置空，后面的 auto-sizing 不再生效。
-2. **auto-sizing 压 ratio。**没写 ratio 和 size 时，auto_size_hicache 按本机内存算一个上限[（hicache_auto_size.py:83）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/hicache_auto_size.py#L83)：可用内存（容器里按 cgroup 限额）先扣 10 GiB 留给系统[（pool_host/base.py:28）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/pool_host/base.py#L28)，再除以本机的 rank 数[（:84）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/pool_host/base.py#L84)，乘 fraction（默认 0.8）得到每个 rank 的预算，ratio = min（2，预算 × 0.95 ÷ 显存池字节数），然后在所有 rank 之间取最小值。结果打在一行 INFO 日志里：HiCache auto-sizing: ratio 2.000 -> x[（:115）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/hicache_auto_size.py#L115)。
-3. **算 token 数。**HostKVCache 初始化时[（:171）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/pool_host/base.py#L171)，写了 --hicache-size 就用 size × 1e9 ÷ 每 token 字节数，否则用显存池 token 数 × ratio，再多补一页。结果不比显存池大时打一行 WARNING：host pool is smaller than the device pool; L2 cache effectiveness is reduced。
+1. **定 ratio 的默认值**。没写 --hicache-ratio 时，cache 模式取 2，buffer_only 取 1.2，decode 实例先留空[（hicache_hook.py:100）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/hicache_hook.py#L100)。只要显式写了 ratio 或 --hicache-size，--hicache-host-memory-fraction 就被置空，后面的 auto-sizing 不再生效。
+2. **auto-sizing 压 ratio**。没写 ratio 和 size 时，auto_size_hicache 按本机内存算一个上限[（hicache_auto_size.py:83）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/hicache_auto_size.py#L83)：可用内存（容器里按 cgroup 限额）先扣 10 GiB 留给系统[（pool_host/base.py:28）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/pool_host/base.py#L28)，再除以本机的 rank 数[（:84）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/pool_host/base.py#L84)，乘 fraction（默认 0.8）得到每个 rank 的预算，ratio = min（2，预算 × 0.95 ÷ 显存池字节数），然后在所有 rank 之间取最小值。结果打在一行 INFO 日志里：HiCache auto-sizing: ratio 2.000 -> x[（:115）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/hicache_auto_size.py#L115)。
+3. **算 token 数**。HostKVCache 初始化时[（:171）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/pool_host/base.py#L171)，写了 --hicache-size 就用 size × 1e9 ÷ 每 token 字节数，否则用显存池 token 数 × ratio，再多补一页。结果不比显存池大时打一行 WARNING：host pool is smaller than the device pool; L2 cache effectiveness is reduced。
 4. **检查能不能分配。**\_allocate_host_buffer 拿请求的字节数和预算比[（:237）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/pool_host/base.py#L237)，不够就报 Not enough host memory available. Requesting X GB but only have Y GB free，启动失败。
 
 拿 Llama-3.1-70B、8 卡 H100、TP 8 算一遍：每个 rank 的显存池 1,251,703 token，每 token 40 KiB，合计 47.7 GiB。整机 2 TiB 内存时，每 rank 预算（2048 − 10）÷ 8 × 0.8 = 203.8 GiB，ratio 2 原样保留，主机池 95.5 GiB。
@@ -204,7 +204,7 @@ DeepSeek-V3 在 8 卡 H200 上，激活参数 37B 被 8 卡平分，又是 FP8 �
 
 重算的边际代价随前缀变长而上升，因为注意力是平方项；纯搬运的边际代价和前缀长度无关，但整条请求还要再付一次固定开销（首包、排队、launch、跨 rank 同步）。所以在固定开销取 0 的纯边际模型里，只要搬运的每 token 代价低于重算，就能找到一个回本长度：前缀长于它时搬运便宜；前缀短于回本长度、或者固定开销不可忽略时，要把两者一起算。4.1 节按页扫出来的就是这个纯边际结果：固定开销取 0 时，L2 和 RDMA 在四个模型上、64 token 的页粒度以上回本长度都为 0。
 
-这是边际代价的结论，不是单 token 极限或真实链路上的收益承诺。3FS 平分后在三个稠密或激活参数较多的模型上页粒度以上都划算，DeepSeek-V3 要前缀长于 7424 token。一块本地 NVMe 被 8 个 rank 平分，每 rank 只有 0.8 GB/s，回本长度是 4.7 万到 25 万 token，基本只对超长上下文有意义。配套 hicache_sim.py 新增 --fixed-ms，把实测的每条请求固定开销代进去以后，回本下界会整体后移。
+这是边际代价的结论，不是单 token 极限或真实链路上的收益承诺。3FS 平分后在三个稠密或激活参数较多的模型上页粒度以上都划算，DeepSeek-V3 要前缀长于 7424 token。一块本地 NVMe 被 8 个 rank 平分，每 rank 只有 0.8 GB/s，回本长度是 4.7 万到 250k token，基本只对超长上下文有意义。配套 hicache_sim.py 新增 --fixed-ms，把实测的每条请求固定开销代进去以后，回本下界会整体后移。
 
 这个模型有三处会让结论偏乐观。带宽是共享的：一个节点的存储网卡被 8 个 rank 平分，两张 GPU 挂在同一个 PCIe 交换芯片下时 H2D 也要分，按单卡测出来的带宽算会高估一倍。L3 有首包延迟和排队，短前缀时固定开销占比大。搬回来的 KV 要占主机池，抢占的是本来可以缓存别的前缀的位置。
 
@@ -212,7 +212,7 @@ DeepSeek-V3 在 8 卡 H200 上，激活参数 37B 被 8 卡平分，又是 FP8 �
 
 还有一条容易忽略：预取发生在排队时间里。只要请求排队的时间够长，即使 L3 每 token 比重算慢，搬运也被排队盖住了，不占 GPU 时间。所以「L3 比重算慢」只说明在空闲时它没用；在繁忙时它照样能省下 GPU。判断要不要开 L3，要同时看回本长度和线上的排队时间分布。
 
-## 2.9 怎么选：按负载和链路定配置
+## 2.9 选型对照：按负载和链路定配置
 
 | 场景 | 配置 | 理由 |
 |---|---|---|
@@ -224,7 +224,7 @@ DeepSeek-V3 在 8 卡 H200 上，激活参数 37B 被 8 卡平分，又是 FP8 �
 | 多租户 | 每个租户固定一个 cache_salt | L3 键从第 0 页起隔离，同租户内照常复用 |
 | PD 分离 | prefill 和 decode 都可开，page_first_direct + direct | decode 产生的 KV 也写回 L3，见 [SGL-15｜原理｜PD 分离：prefill 和 decode 拆到两组卡上](./15-pd-disagg.md) |
 
-## 2.10 vLLM 怎么做
+## 2.10 vLLM 的做法
 
 vLLM 把 GPU 之外的 KV 缓存交给 KV connector 框架。最简单的用法是 kv_offloading_size 给 CPU 缓存容量，kv_offloading_backend 选 native 或 lmcache[[14]](https://docs.vllm.ai/en/latest/configuration/engine_args.html)。最近的改动集中在细节上：CPU 层的小命中改为在本步内同步加载，避免为几个块多等一步[[15]](https://github.com/vllm-project/vllm/pull/61961)；OffloadingConnector 开始处理 EAGLE、MTP 分组下不满块的尾部[[16]](https://github.com/vllm-project/vllm/pull/61019)。
 
@@ -239,7 +239,7 @@ SGLang 的 HiCache 是调度器内建的三层：GPU、主机内存、外部存�
 
 ![内建三层对插件 connector](assets/14-hicache/fig-05.svg)
 
-# 第 3 章 · 源码走读：一条请求穿过三层缓存的 18 个落脚点
+# 第 3 章 源码走读：一条请求穿过三层缓存的 18 个落脚点
 
 按一条请求的生命周期排：先是启动时参数怎么解析、主机池怎么定大小，然后是请求入队触发 L3 预取、调度时决定等不等、命中的主机前缀怎么逐层搬回，最后是写回、淘汰、L3 的键和指标。行号都对应主干 8fabf5e。
 
@@ -266,7 +266,7 @@ SGLang 的 HiCache 是调度器内建的三层：GPU、主机内存、外部存�
 
 我们读的时候分了两遍。第一遍顺着 6 到 12 看预取，这是 HiCache 里最容易出线上问题的一段，重点看两处 all_reduce：一处让所有 rank 拉同样多的页，一处让所有 rank 同时停。第二遍顺着 13 到 17 看 L1 和 L2 之间的来回，对照 [SGL-08｜原理｜RadixAttention：基数树的匹配、插入、加锁与驱逐](./08-radix-attention.md) 的 radix 树，看节点多出来的 host_value 在插入、命中、淘汰三处分别怎么变。指标在 [metrics_collector.py:1935](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/observability/metrics_collector.py#L1935)（按来源拆开的 cached_tokens_total）和 [:2197](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/observability/metrics_collector.py#L2197)（StorageMetricsCollector），第 5 章的排障都靠它们。
 
-# 第 4 章 · 实验：在 CPU 上把三层缓存算一遍
+# 第 4 章 实验：在 CPU 上把三层缓存算一遍
 
 配套目录有两个脚本。hicache_sim.py 管代价和命中：每 token 重算和搬运的代价、回本前缀、逐层重叠，按页模拟三层的 TierSim，三种预取策略的 TTFT，页哈希链和键名。resolve_sim.py 管配置：参数的解析和互相改写、主机池的大小。从源码移植的部分是备份门槛、两层的淘汰规则、预取的阈值和半池上限、timeout 公式、哈希链、键名、参数改写和主机池算法，这些和代码逐行对得上。
 
@@ -306,7 +306,7 @@ python3 hicache_sim.py
 
 cell B 是每个 rank 上每 token 的 KV 字节数。70B 在 4 卡上按 KV 头切，每 rank 只有 80 KiB。235B 的 KV 头少，48 KiB。DeepSeek-V3 是 MLA，每个 rank 存整份压缩后的 KV，68.6 KiB。重算一列差得更大：70B 激活参数最多，每 token 74 微秒；两个 MoE 激活参数只有 22B 和 37B，又被 8 卡分摊，只有 11 到 13 微秒。所以同一条 3FS 链路，在 70B 上是重算的五分之一，在 DeepSeek-V3 上反而比重算贵。
 
-回本前缀那张表里，NVMe 一列最能说明注意力项的作用。前缀短时重算只剩线性层，每 token 是常数；前缀变长，每个新 token 要和前面所有 token 做注意力，重算的边际代价线性上涨，搬运的边际代价不变，所以在模型覆盖的长度区间内两条线会相交；如果回本点落在模型上下文上限之外，这条链路在实际可用长度里就始终不划算，表里用 1M 的扫描上限标成「-」。70B 层数多、头数多，注意力项涨得快，4.7 万 token 就回本。
+回本前缀那张表里，NVMe 一列最能说明注意力项的作用。前缀短时重算只剩线性层，每 token 是常数；前缀变长，每个新 token 要和前面所有 token 做注意力，重算的边际代价线性上涨，搬运的边际代价不变，所以在模型覆盖的长度区间内两条线会相交；如果回本点落在模型上下文上限之外，这条链路在实际可用长度里就始终不划算，表里用 1M 的扫描上限标成「-」。70B 层数多、头数多，注意力项涨得快，47k token 就回本。
 
 8B 要 24.8 万。第三张表是把这些数代进一条请求做的模型演算，不是真机实测：L2 逐层重叠后，主机命中的 prefill 只比单算 2048 个新 token 多一点；3FS 在 DeepSeek-V3 上重叠以后是 430 ms，仍然只有全部重算的一半，因为 32K 已经远过了 7424 的回本线。这些数都没算固定开销，短前缀要以 4.7 节的真机校准为准。
 
@@ -545,7 +545,7 @@ nvbandwidth 测出的 8 卡并发 H2D 带宽，回填到 hicache_sim.py 的 LINK
 
 prefetch_bandwidth 直方图是实测的 L3 每 rank 读带宽，可以直接回填模拟。日志里每个 Prefill batch 行（[metrics_reporter.py:754](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler_components/metrics_reporter.py#L754)）的 #cached-token 是本批三层合计的命中，#queue-req 是排队长度，两者一起看，能判断某个时段命中掉下来时队列是不是也空了，也就是预取有没有排队时间可以藏。
 
-# 第 5 章 · 调过的参数和踩过的坑
+# 第 5 章：调过的参数和踩过的坑
 
 ## 5.1 动过的参数
 
@@ -568,27 +568,27 @@ prefetch_bandwidth 直方图是实测的 L3 每 rank 读带宽，可以直接回
 
 ## 5.2 踩过的坑
 
-> 💡 **踩过的坑**：**我们以为 --hicache-ratio 1 就是「加了一倍缓存」。**write_through 下主机池先要给显存里的每一页做备份，ratio 1 时它全是镜像，命中率和不开一样，D2H 白白多出来。4.2 节里 ratio 1 多了 1031 GB 的 D2H，prefill 时间一秒没少。后来主机内存只够 1 倍时，换 write_back 或干脆不开。
+> 💡 **踩过的坑**：**我们以为 --hicache-ratio 1 就是「加了一倍缓存」**。write_through 下主机池先要给显存里的每一页做备份，ratio 1 时它全是镜像，命中率和不开一样，D2H 白白多出来。4.2 节里 ratio 1 多了 1031 GB 的 D2H，prefill 时间一秒没少。后来主机内存只够 1 倍时，换 write_back 或干脆不开。
 
-> 💡 **踩过的坑**：**把 --hicache-size 当成整机大小。**它按每个 rank 算，单位是 1e9 字节。8 卡写 120，整机要 960 GB，512 GiB 的机器直接启动失败；写 30 能起，可每个 rank 30 GB 比 70B 的显存池还小，照样告警。
+> 💡 **踩过的坑**：**把 --hicache-size 当成整机大小**。它按每个 rank 算，单位是 1e9 字节。8 卡写 120，整机要 960 GB，512 GiB 的机器直接启动失败；写 30 能起，可每个 rank 30 GB 比 70B 的显存池还小，照样告警。
 
-> 💡 **踩过的坑**：**我们没看启动日志里的 auto-sizing。**没写 ratio 和 size 时，主机池的大小取决于启动那一刻的可用内存。同机先起的进程、page cache 多了，ratio 就悄悄降下来，可能降到 1 以下。现在日志里出现 HiCache auto-sizing: ratio 2.000 -> x，x 小于 2 就要处理。
+> 💡 **踩过的坑**：**我们没看启动日志里的 auto-sizing**。没写 ratio 和 size 时，主机池的大小取决于启动那一刻的可用内存。同机先起的进程、page cache 多了，ratio 就悄悄降下来，可能降到 1 以下。现在日志里出现 HiCache auto-sizing: ratio 2.000 -> x，x 小于 2 就要处理。
 
-> 💡 **踩过的坑**：**把默认的预取 timeout 照单全收。**每 1K token 0.25 秒，32K 前缀给 9 秒，而 DeepSeek-V3 在 8 卡 H200 上重算这段只要 0.94 秒。存储一抖，TTFT 就是 10 秒。后来把 per_ki 按 1024 × 每 token 重算秒数定，base 取 0.05 到 0.2。
+> 💡 **踩过的坑**：**把默认的预取 timeout 照单全收**。每 1K token 0.25 秒，32K 前缀给 9 秒，而 DeepSeek-V3 在 8 卡 H200 上重算这段只要 0.94 秒。存储一抖，TTFT 就是 10 秒。后来把 per_ki 按 1024 × 每 token 重算秒数定，base 取 0.05 到 0.2。
 
-> 💡 **踩过的坑**：**按官方设计文档里的默认值调 timeout。**文档写的是 base 2、per_ki 0.1、上限 30 秒[[5]](https://docs.sglang.io/docs/advanced_features/hicache_design)，8fabf5e 的代码是 1 和 0.25，没有上限，prefetch_timeout_max 不被 HiCache 读取。现在以 hybrid_cache_controller.py:404 为准。
+> 💡 **踩过的坑**：**按官方设计文档里的默认值调 timeout**。文档写的是 base 2、per_ki 0.1、上限 30 秒[[5]](https://docs.sglang.io/docs/advanced_features/hicache_design)，8fabf5e 的代码是 1 和 0.25，没有上限，prefetch_timeout_max 不被 HiCache 读取。现在以 hybrid_cache_controller.py:404 为准。
 
-> 💡 **踩过的坑**：**以为换成 best_effort 就万事大吉。**它从不让请求等，TTFT 是稳了，可排队时间短时几乎什么都拉不到：4.3 节排队 0 ms 时拿到 0 个 token，排队 200 ms 在 3FS 上只拿到一批，剩下的重算，TTFT 反而比不挂 L3 还高。后来只在队列常年有积压的服务上用它。
+> 💡 **踩过的坑**：**以为换成 best_effort 就万事大吉**。它从不让请求等，TTFT 是稳了，可排队时间短时几乎什么都拉不到：4.3 节排队 0 ms 时拿到 0 个 token，排队 200 ms 在 3FS 上只拿到一批，剩下的重算，TTFT 反而比不挂 L3 还高。后来只在队列常年有积压的服务上用它。
 
-> 💡 **踩过的坑**：**以为主机池很大，L3 的预取就能放开拉。**在途预取最多占主机池的一半，write_through 下另外还有显存那么大的一块在做镜像。reason=「host_capacity」一直涨时，要么加大主机池，要么减少同时在途的长前缀预取。
+> 💡 **踩过的坑**：**以为主机池很大，L3 的预取就能放开拉**。在途预取最多占主机池的一半，write_through 下另外还有显存那么大的一块在做镜像。reason=「host_capacity」一直涨时，要么加大主机池，要么减少同时在途的长前缀预取。
 
-> 💡 **踩过的坑**：**用文件后端做跨节点共享。**它默认写本机 /tmp/hicache，只在同一台机器的实例之间可见，而且 SGLang 不淘汰，写满磁盘为止。后来跨节点改用 Mooncake、3FS、NIXL 这类后端。
+> 💡 **踩过的坑**：**用文件后端做跨节点共享**。它默认写本机 /tmp/hicache，只在同一台机器的实例之间可见，而且 SGLang 不淘汰，写满磁盘为止。后来跨节点改用 Mooncake、3FS、NIXL 这类后端。
 
-> 💡 **踩过的坑**：**我们换了 TP 或权重以后指望 L3 继续命中，或者没意识到它在命中。**MHA 的键带 tp_rank 和 tp_size，换 TP 后全部作废；键里没有权重版本，同一路径换了权重，旧 KV 照样命中，输出悄悄变差。现在发版时换 cache_salt 或换存储前缀。
+> 💡 **踩过的坑**：**我们换了 TP 或权重以后指望 L3 继续命中，或者没意识到它在命中**。MHA 的键带 tp_rank 和 tp_size，换 TP 后全部作废；键里没有权重版本，同一路径换了权重，旧 KV 照样命中，输出悄悄变差。现在发版时换 cache_salt 或换存储前缀。
 
-> 💡 **踩过的坑**：**我们相信了最佳实践文档里「page_first 配 direct 会切到 layer_first」。**代码切到的是 page_first_direct[[10]](https://docs.sglang.io/docs/advanced_features/hicache_best_practices)，日志里那行 WARN 写得很清楚。另外 mooncake 不收 layer_first，hf3fs 收，同一套配置换后端，布局可能不同。
+> 💡 **踩过的坑**：**我们相信了最佳实践文档里「page_first 配 direct 会切到 layer_first」**。代码切到的是 page_first_direct[[10]](https://docs.sglang.io/docs/advanced_features/hicache_best_practices)，日志里那行 WARN 写得很清楚。另外 mooncake 不收 layer_first，hf3fs 收，同一套配置换后端，布局可能不同。
 
-> 💡 **踩过的坑**：**我们对 FP8 MoE 模型想当然地开了 L3。**DeepSeek-V3 每 token 重算 11.4 微秒，3FS 平分到每 rank 后搬运要 13.1 微秒，前缀短于 7424 token 时搬回来更慢。现在开之前先按 4.1 节算回本线，再看线上前缀长度和排队时间的分布。
+> 💡 **踩过的坑**：**我们对 FP8 MoE 模型想当然地开了 L3**。DeepSeek-V3 每 token 重算 11.4 微秒，3FS 平分到每 rank 后搬运要 13.1 微秒，前缀短于 7424 token 时搬回来更慢。现在开之前先按 4.1 节算回本线，再看线上前缀长度和排队时间的分布。
 
 ## 5.3 我们的看法
 
@@ -598,9 +598,9 @@ L3 要不要开，答案取决于三个数：每 token 的重算代价、每 ran
 
 分层 KV 缓存这条路线会越走越远。CachedAttention、Mooncake、LMCache 和 HiCache 处理的是同一个问题，区别在缓存层放在引擎里还是引擎外、按会话还是按前缀组织。往后的方向大概是三个：KV 压缩让搬运更便宜，按 TP 最小公倍数切头让不同并行度的实例共享 L3，以及 PD 分离以后 prefill 和 decode 两侧都往同一个 L3 写。最后这一条是下一篇的内容。
 
-> 💡 **2026-12 前沿对照（MFlashKV 零 CPU NVMe 路径）**：HiCache 的 L2/L3 仍以主机内存池和存储后端插件为中转。2026 年 12 月随 MiniMax-M4 开源的 **MFlashKV**（MIT）则把 NVMe SSD 队列直接交由加速器驱动：`mflashkv_target.ko` 接管控制器，CUDA warp（本地 NVMe 或 RoCEv2 DOCA GPUNetIO + Hopper TMA）与昇腾 950 AIV（UDMA）经 `submit_batches` / `finish_batches` 直接读写 4 KiB 裸块，无逐 I/O CPU 参与；配合 MSA2 的 16-token = 4 KiB 块与 2 层前瞻，在匹配全 HBM 单请求 TPOT 的同时每 GB KV 存储成本降约 99.4%[[19]](https://arxiv.org/abs/2612.11484)[[20]](https://github.com/MiniMax-AI/MFlashKV)。截至 2026-12-12，SGLang 上游尚无合并的 MFlashKV / MiniMax-M4 后端实现。
+> 💡 **2026-12 前沿对照（MFlashKV 零 CPU NVMe 路径）**：HiCache 的 L2/L3 仍以主机内存池和存储后端插件为中转。2026 年 12 月随 MiniMax-M4 开源的 **MFlashKV**（MIT）则把 NVMe SSD 队列直接交由加速器驱动：`mflashkv_target.ko` 接管控制器，CUDA warp（本地 NVMe 或 RoCEv2 DOCA GPUNetIO + Hopper TMA）与昇腾 950 AIV（UDMA）经 `submit_batches` 与 `finish_batches` 直接读写 4 KiB 裸块，无逐 I/O CPU 参与；配合 MSA2 的 16-token = 4 KiB 块与 2 层前瞻，在匹配全 HBM 单请求 TPOT 的同时每 GB KV 存储成本降约 99.4%[[19]](https://arxiv.org/abs/2612.11484)[[20]](https://github.com/MiniMax-AI/MFlashKV)。截至 2026-12-12，SGLang 上游尚无合并的 MFlashKV / MiniMax-M4 后端实现。
 
-# 第 6 章 · 上线核对和下一步
+# 第 6 章：上线核对和下一步
 
 > 📌 **上线前逐条核对**
 > - 启动日志里没有 smaller than the device pool；HiCache auto-sizing 那一行里 ratio 没有被压到 2 以下，生产环境显式写了 --hicache-size 让这一行消失

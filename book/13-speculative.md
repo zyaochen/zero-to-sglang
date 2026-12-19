@@ -14,13 +14,13 @@
 >
 > **代码**：[zero-to-sglang/13-speculative](../13-speculative)。spec_sim.py 实现接受率和加速比公式、rejection sampling、树验证、和 SGLang 同布局的 EAGLE-2 动态树，以及 NGRAM 草稿。resolve_sim.py 移植 --speculative-\* 解析链和 KV 预留计算，adaptive_sim.py 移植 adaptive 投机的 EMA 和迟滞。只用标准库，行号按主干 8fabf5e 核对。
 
-# 导读 · 结论先行
+# 导读：结论先行
 
-1. **一轮投机解码的收益只看三个数。**每轮期望产出 E = (1 − α^(k+1)) ÷ (1 − α)，加速比 = E ÷ (1 + k·c)。α=0.8、c=0.05 时 k=3 的加速比 2.57，k=8 是 3.09；α=0.6 时最优 k 只有 4，加速比不到 2。α 由草稿的训练数据和实际负载决定，线上从 accept len 反推；k 跟着 α 走，α 不高时猜长只是白算。
-2. **正确的验证规则让输出分布和目标模型完全一样。**贪心时逐层比 argmax；采样时链式草稿用 rejection sampling（接受概率 min(1, p/q)），树形草稿用 target-only 规则（只看目标概率，按兄弟顺序做逆 CDF）。两个 threshold 参数调低以后会多接受，代价是输出分布变了，这一点文档写得很轻，模拟里 TV 距离从 0.002 跳到 0.30。
-3. **EAGLE 的草稿是一棵按累计概率挑出来的树。**steps 是深度，topk 是每层展开的宽度，num_draft_tokens 是最后留下验证的节点数。topk=1 时树退化成链，num_draft_tokens 会被强制改成 steps+1。树越宽 accept len 越高，但 accept rate 的分母也跟着变大，两个指标不能横着比。
-4. **SGLang 会悄悄改我们写的参数。**开投机以后 max_running_requests 默认降到 48，STANDALONE 和 NGRAM 还会关掉 mixed chunk。三个树参数要么全填要么全不填，只填一个会在 assert 上崩。adaptive 只认 EAGLE / EAGLE3 加 topk=1，组合不对只打一行 WARN 就退回静态参数。topk 大于 1 配 page 64 时，每个分支按整页预留，48 个请求吃掉 12% 的 KV 池。
-5. **batch 大了先关宽树，再关投机。**验证 token 数 = batch × num_draft_tokens，越过 Roofline 拐点以后猜错的 token 要真金白银地算。Llama-3.1-8B 在 H100 上，链式 (3,1,4) 到 batch 256 还有 2.3 倍，宽树 (3,4,16) 在 batch 32 开始掉、128 时低于 1。adaptive 的默认配置在 batch 64 以上直接把 steps 设成 0，就是这个道理。
+1. **一轮投机解码的收益只看三个数**。每轮期望产出 E = (1 − α^(k+1)) ÷ (1 − α)，加速比 = E ÷ (1 + k·c)。α=0.8、c=0.05 时 k=3 的加速比 2.57，k=8 是 3.09；α=0.6 时最优 k 只有 4，加速比不到 2。α 由草稿的训练数据和实际负载决定，线上从 accept len 反推；k 跟着 α 走，α 不高时猜长只是白算。
+2. **正确的验证规则让输出分布和目标模型完全一样**。贪心时逐层比 argmax；采样时链式草稿用 rejection sampling（接受概率 min(1, p/q)），树形草稿用 target-only 规则（只看目标概率，按兄弟顺序做逆 CDF）。两个 threshold 参数调低以后会多接受，代价是输出分布变了，这一点文档写得很轻，模拟里 TV 距离从 0.002 跳到 0.30。
+3. **EAGLE 的草稿是一棵按累计概率挑出来的树**。steps 是深度，topk 是每层展开的宽度，num_draft_tokens 是最后留下验证的节点数。topk=1 时树退化成链，num_draft_tokens 会被强制改成 steps+1。树越宽 accept len 越高，但 accept rate 的分母也跟着变大，两个指标不能横着比。
+4. **SGLang 会悄悄改我们写的参数**。开投机以后 max_running_requests 默认降到 48，STANDALONE 和 NGRAM 还会关掉 mixed chunk。三个树参数要么全填要么全不填，只填一个会在 assert 上崩。adaptive 只认 EAGLE / EAGLE3 加 topk=1，组合不对只打一行 WARN 就退回静态参数。topk 大于 1 配 page 64 时，每个分支按整页预留，48 个请求吃掉 12% 的 KV 池。
+5. **batch 大了先关宽树，再关投机**。验证 token 数 = batch × num_draft_tokens，越过 Roofline 拐点以后猜错的 token 要真金白银地算。Llama-3.1-8B 在 H100 上，链式 (3,1,4) 到 batch 256 还有 2.3 倍，宽树 (3,4,16) 在 batch 32 开始掉、128 时低于 1。adaptive 的默认配置在 batch 64 以上直接把 steps 设成 0，就是这个道理。
 
 ![一轮投机解码：草稿猜几个，目标模型一次前向全验，接受最长的对的前缀](assets/13-speculative/fig-01.svg)
 
@@ -30,7 +30,7 @@
 
 **📎 与系列其他文档的分工**：decode 为什么受带宽限制、Roofline 怎么算，见 [SGL-02｜上手｜推理账本：显存、KV 与 Roofline](./02-ledger.md)。验证时为什么能把一棵树塞进一次前向，靠的是 [SGL-10｜原理｜注意力后端：FlashInfer、FA3、Triton、TRTLLM 怎么选、怎么接进 CUDA Graph](./10-attention-backend.md) 讲的注意力后端对自定义 mask 的支持。CUDA Graph 为什么要按 batch 档位捕获，见 [SGL-09｜原理｜Overlap 调度与 CUDA Graph：把 CPU 开销藏到 GPU 后面](./09-overlap-cudagraph.md)，adaptive 的槽位就是按这些档位切的。KV 池和 page size，见 [SGL-07｜原理｜内存池与页表：req_to_token、token_to_kv 与 page size](./07-memory-pool.md)。草稿模型能不能量化，接着 [SGL-12｜原理｜量化：FP8、INT4 与 KV 量化怎么选](./12-quantization.md) 在 5.1 节说。
 
-# 第 1 章 · 问题：同样开了投机解码，有人快 2 倍，有人变慢
+# 第 1 章 问题：同样开了投机解码，有人快 2 倍，有人变慢
 
 线上常见的情形：
 
@@ -59,9 +59,9 @@
 | adaptive 怎么切 steps，为什么高接受率时升不到顶 | 2.8、4.9、4.10 |
 | 给一个模型和一种负载，该选哪种投机 | 2.9 |
 
-# 第 2 章 · 原理：猜、验、接受，以及什么时候不该猜
+# 第 2 章 原理：猜、验、接受，以及什么时候不该猜
 
-## 2.1 为什么能投机：decode 时算力闲着
+## 2.1 投机解码的收益来源：decode 阶段的闲置算力
 
 decode 一步只给每个请求算一个 token，GEMM 的形状是 batch × hidden 乘 hidden × hidden，batch 小时算术强度只有 batch 那么大，远低于 H100 BF16 的拐点（989 TFLOPS ÷ 3.35 TB/s ≈ 295 FLOP/字节，对应每次读权重摊给约 295 个 token）[[4]](https://www.nvidia.com/en-us/data-center/h100/)[[5]](https://dl.acm.org/doi/10.1145/1498765.1498785)。
 
@@ -211,7 +211,7 @@ steps=0 就是不投机，所以默认配置在 batch 64 以上自动关掉投�
 
 切换 steps 要配合 CUDA Graph。草稿和验证的图按 batch 档位和 steps 分别捕获，[SGL-09｜原理｜Overlap 调度与 CUDA Graph：把 CPU 开销藏到 GPU 后面](./09-overlap-cudagraph.md) 讲过 batch 先补齐到不小于它的图尺寸。adaptive 的路由也分两步[（:342）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/speculative/adaptive_spec_params.py#L342)：先把 batch 补齐到 CUDA Graph 尺寸，再找不超过这个尺寸的最大槽位。batch 9 补到 12，落进 8 号槽位；batch 33 补到 48，落进 32 号槽位。起始 steps 不在某个槽位的候选里时，构造函数取候选的中位数，所以 32 号槽位从 1 起步。每个槽位各自维护 EMA，batch 在档位间跳动时互不污染。
 
-## 2.9 怎么选
+## 2.9 投机解码方案选型
 
 把前面几节合起来，按模型和负载给一个起点。参数写成 (steps, topk, num_draft_tokens)。
 
@@ -228,7 +228,7 @@ steps=0 就是不投机，所以默认配置在 batch 64 以上自动关掉投�
 
 表里的参数只是起点，最终要用 bench_speculative.py 在自己的 prompt 和并发上扫一遍，这是 SGLang 源码和文档都推荐的做法[[1]](https://docs.sglang.io/docs/advanced_features/speculative_decoding)。4.11 节给出完整的命令。
 
-## 2.10 vLLM 怎么做
+## 2.10 vLLM 的做法
 
 vLLM 用一个 --speculative-config 的 JSON 配置投机解码，method 可选 ngram、draft_model、suffix、eagle、eagle3、MTP、dflash、dspark，num_speculative_tokens 定草稿长度[[20]](https://docs.vllm.ai/en/latest/features/speculative_decoding/)[[21]](https://github.com/vllm-project/vllm/blob/a23fd9903418de0e1d3757bb23e2f1697eb066f3/vllm/config/speculative.py)。
 
@@ -245,7 +245,7 @@ SGLang 的算法集合与之相近，EAGLE、EAGLE3、NEXTN、STANDALONE、NGRAM
 
 ![同一批算法，两种配置风格](assets/13-speculative/fig-07.svg)
 
-# 第 3 章 · 源码走读：一轮 EAGLE 投机解码的 18 个落脚点
+# 第 3 章 源码走读：一轮 EAGLE 投机解码的 18 个落脚点
 
 前 7 行是启动时的参数解析和内存规划，后 11 行是运行时一轮投机的路径。
 
@@ -274,7 +274,7 @@ SGLang 的算法集合与之相近，EAGLE、EAGLE3、NEXTN、STANDALONE、NGRAM
 
 投机解码的大部分复杂度来自最后这一步：每个请求接受的长度不一样，KV 释放、位置更新、下一轮草稿的输入都要按请求分别处理。v2 worker 把这些操作尽量放在 GPU 上，配合 overlap 调度，避免每轮一次 CPU 同步。
 
-# 第 4 章 · 实验：在 CPU 上算接受率、验证分布、建树和解析参数
+# 第 4 章 实验：在 CPU 上算接受率、验证分布、建树和解析参数
 
 三个脚本分工如下。spec_sim.py 管算术和算法：接受率公式、几种验证规则、动态树、Roofline 加速比、NGRAM。resolve_sim.py 管启动时那条解析链和 KV 账。adaptive_sim.py 管运行时切 steps。公式和验证规则是按论文实现的，可以和理论值逐位对账。建树、解析链、KV 预留和 adaptive 是按 8fabf5e 的源码逐行移植的，结果应该和真实启动一致。Roofline 加速比是上限估算，看的是拐点在哪，不是绝对值。
 
@@ -621,7 +621,7 @@ python3 -m sglang.bench_serving --backend sglang --port 30000 \
 
 它测的是静态 batch，适合找每个 batch 档位的最优树形。第 4 步用 bench_serving 在真实到达模式下压测[[22]](https://docs.sglang.io/docs/developer_guide/bench_serving)，--max-concurrency 分别取 1、4、16、64，开关投机两个服务各压一遍，画出加速比随并发的曲线，和 4.5 节的拐点对照。真机上的拐点通常比 Roofline 早，早得太多就用 profiler 看验证那次前向里注意力 kernel 的耗时[[23]](https://docs.sglang.io/docs/developer_guide/benchmark_and_profiling)，树形 mask 在某些后端上会退化成更慢的实现。
 
-# 第 5 章 · 调过的参数和踩过的坑
+# 第 5 章：调过的参数和踩过的坑
 
 ## 5.1 动过的参数
 
@@ -673,7 +673,7 @@ python3 -m sglang.bench_serving --backend sglang --port 30000 \
 
 关于高并发，我们的判断是保守一些更好。Roofline 估算给的是上限，真机的拐点来得更早，而线上并发的波动会让一个固定树形在一天里的不同时段表现完全不同。topk=1 的链加 adaptive 是目前最稳的默认：低并发时猜长，高并发时自动退到 0。宽树留给延迟敏感、并发可控的服务，比如单用户的代码助手。无论哪种，我们上线前都有一条开关投机的加速比随并发曲线，没有这条曲线的投机配置不上生产。
 
-# 第 6 章 · 上线核对和下一步
+# 第 6 章：上线核对和下一步
 
 > 📌 **上线前逐条核对**
 > - 在启动日志里 grep 过 reset to 48、is adjusted、adaptive disabled、Mixed chunked prefill is disabled，每一行的原因都查清了，最终参数和预期一致

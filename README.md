@@ -51,7 +51,7 @@
 | `17-tuning/` | SGL-17 参数调优手册 | 日志解析与调参记录模板 |
 | `18-observability/` | SGL-18 可观测与 profiling | 指标抓取与 trace 分析 |
 | `19-cluster-rl/` | SGL-19 集群与 RL rollout | 路由策略模拟 |
-| `20-contrib/` | SGL-20 前沿复盘（读新 PR 的工具） | check_pr.py 标题 / 规模 / CODEOWNERS 自查、find_symbol.sh、replay_utilization.py、PR 模板与 #22713 修法补丁 |
+| `20-contrib/` | SGL-20 前沿复盘（读新 PR 的工具） | check_pr.py 标题、规模与 CODEOWNERS 自查、find_symbol.sh、replay_utilization.py、PR 模板与 #22713 修法补丁 |
 | `21-deepseek/` | SGL-21 DeepSeek 开源与 SGLang | check_config.py 推 V4.1 注意力后端与校验 Engram 配置、align_bench.py 对齐 DeepInfer 复测测法 |
 | `22-dsv41-deploy/` | SGL-22 DeepSeek-V4.1-Flash 部署 | plan.py 按卡型分档、算每卡显存账并给启动命令，host_setup.sh 消费级主机设置，bench_h20.sh H20 压测 |
 | `23-qwen32b-deploy/` | SGL-23 Qwen3-32B 部署 | plan.py 按卡型选精度和卡数、复算默认 mem-fraction 和 KV 容量并给启动命令，含 Qwen3.8-27B 状态槽配比；smoke.py、bench.sh |
