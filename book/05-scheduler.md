@@ -1,14 +1,14 @@
 # SGL-05｜原理｜调度器：waiting、running 与 KV 预算
 
-> 🎯 <p><b>遇到的问题</b>：[SGL-04｜原理｜请求旅程：从 HTTP 到流式返回](./04-request-path.md) 把调度进程当成黑箱，这一篇把箱子打开。调度器每一轮只回答一个问题：这一步 GPU 跑什么，是从 waiting 队列挑一批新请求做 prefill，还是让 running 里的请求各走一个 token。答案取决于三本账：KV 池还剩多少，这一批的算力预算还剩多少，running 里的请求将来还要占多少 KV。</p><p>第三本没人算得准，因为谁也不知道请求会在第几个 token 碰到 EOS。SGLang 用一个会衰减、会被打回去的系数 new_token_ratio 去猜。猜松了，KV 撑爆，只能把在跑的请求退回去重算；猜紧了，KV 空着，队列越排越长。</p><p><b>主线</b>：调度器每一轮只决定一件事：这一步 GPU 跑哪些 token；准入、排序和抢占都是在为这个决定记账。</p><p><b>读完这一篇</b>：能读懂 Prefill batch、Decode batch、KV cache pool is full 三类日志，给定池子状态算出某条请求为什么没进来。能说清 fcfs、lpm、dfs-weight 各适合什么负载，按 token usage 和 retract 频率调 schedule_conservativeness，开优先级调度前估出被抢占的代价。</p><p><b>代码</b>：<a href="../05-scheduler">zero-to-sglang/05-scheduler</a>。sim_scheduler.py 只用标准库，在 CPU 上复刻两条队列、PrefillAdder 的预算、四种排序策略、chunked 续跑、radix 前缀树、ratio 衰减与 retract、优先级抢占，日志格式和线上逐字段一致。行号按主干 8fabf5e 核对。</p>
+> 🎯 <p>**遇到的问题**：[SGL-04｜原理｜请求旅程：从 HTTP 到流式返回](./04-request-path.md) 把调度进程当成黑箱，这一篇把箱子打开。调度器每一轮只回答一个问题：这一步 GPU 跑什么，是从 waiting 队列挑一批新请求做 prefill，还是让 running 里的请求各走一个 token。答案取决于三本账：KV 池还剩多少，这一批的算力预算还剩多少，running 里的请求将来还要占多少 KV。</p><p>第三本没人算得准，因为谁也不知道请求会在第几个 token 碰到 EOS。SGLang 用一个会衰减、会被打回去的系数 new_token_ratio 去猜。猜松了，KV 撑爆，只能把在跑的请求退回去重算；猜紧了，KV 空着，队列越排越长。</p><p>**主线**：调度器每一轮只决定一件事：这一步 GPU 跑哪些 token；准入、排序和抢占都是在为这个决定记账。</p><p>**读完这一篇**：能读懂 Prefill batch、Decode batch、KV cache pool is full 三类日志，给定池子状态算出某条请求为什么没进来。能说清 fcfs、lpm、dfs-weight 各适合什么负载，按 token usage 和 retract 频率调 schedule_conservativeness，开优先级调度前估出被抢占的代价。</p><p>**代码**：<a href="../05-scheduler">zero-to-sglang/05-scheduler</a>。sim_scheduler.py 只用标准库，在 CPU 上复刻两条队列、PrefillAdder 的预算、四种排序策略、chunked 续跑、radix 前缀树、ratio 衰减与 retract、优先级抢占，日志格式和线上逐字段一致。行号按主干 8fabf5e 核对。</p>
 
-# 导读 · 结论先行
+# 导读：结论先行
 
-1. **每一轮 prefill 优先。**get_next_batch_to_run 先试着凑一个 prefill 批，凑出来就跑 prefill，凑不出来才轮到 decode。所以 decode 并不是每轮都跑，waiting 里只要还有能准入的请求，running 就得等这一步。
-2. **准入只看一个数。**remaining_total 等于空闲加可驱逐再减去已承诺。已承诺有两部分：在跑请求的剩余输出乘 ratio，以及本批已收请求的输入加输出预留。新请求的「输入 + min(max_new_tokens, 4096) + 1 页」必须严格小于它，否则返回 NO_TOKEN。
-3. **几个预算同时卡，碰到第一个 NO_TOKEN 就收工。**KV 承诺、chunked_prefill_size、max_prefill_tokens、max_running_requests 任一用完，这一批就封口。循环不会跳过队首的大请求去找后面的小请求，队首阻塞在这里是设计行为。
-4. **默认策略是 fcfs。**lpm 能把共享前缀负载的重复计算砍掉一半以上，靠的是批内去重；waiting 超过 128 条时它自动退回 fcfs。dfs-weight 在 8fabf5e 里没有批内去重，同组请求扎堆到达时和 fcfs 一样差。
-5. **KV 不够时 decode 侧 retract。**输出最少的先退，KV 直接还池不进树，请求回到 waiting 队尾，下次连同已生成的输出一起重算。ratio 每个 decode step 线性降，retract 后按公式抬回去，曲线是锯齿形；schedule_conservativeness 调的就是这条锯齿的高度。
+1. **每一轮 prefill 优先**。get_next_batch_to_run 先试着凑一个 prefill 批，凑出来就跑 prefill，凑不出来才轮到 decode。所以 decode 并不是每轮都跑，waiting 里只要还有能准入的请求，running 就得等这一步。
+2. **准入只看一个数**。remaining_total 等于空闲加可驱逐再减去已承诺。已承诺有两部分：在跑请求的剩余输出乘 ratio，以及本批已收请求的输入加输出预留。新请求的「输入 + min(max_new_tokens, 4096) + 1 页」必须严格小于它，否则返回 NO_TOKEN。
+3. **几个预算同时卡，碰到第一个 NO_TOKEN 就收工**。KV 承诺、chunked_prefill_size、max_prefill_tokens、max_running_requests 任一用完，这一批就封口。循环不会跳过队首的大请求去找后面的小请求，队首阻塞在这里是设计行为。
+4. **默认策略是 fcfs**。lpm 能把共享前缀负载的重复计算砍掉一半以上，靠的是批内去重；waiting 超过 128 条时它自动退回 fcfs。dfs-weight 在 8fabf5e 里没有批内去重，同组请求扎堆到达时和 fcfs 一样差。
+5. **KV 不够时 decode 侧 retract**。输出最少的先退，KV 直接还池不进树，请求回到 waiting 队尾，下次连同已生成的输出一起重算。ratio 每个 decode step 线性降，retract 后按公式抬回去，曲线是锯齿形；schedule_conservativeness 调的就是这条锯齿的高度。
 
 ![每一轮先试 prefill，凑不出来才 decode；KV 不够时 decode 侧退请求](assets/05-scheduler/fig-01.svg)
 
@@ -16,7 +16,7 @@
 
 **📎 与系列其他文档的分工**：请求怎么进调度进程、结果怎么回到客户端，见 [SGL-04｜原理｜请求旅程：从 HTTP 到流式返回](./04-request-path.md)。chunked_prefill_size 取多大、长 prompt 对 ITL 的冲击，留给 [SGL-06｜原理｜Chunked prefill：切块大小、mixed chunk 与 TTFT / ITL 的取舍](./06-chunked-prefill.md)。req_to_token 和 token_to_kv 两级池子怎么分配，留给 [SGL-07｜原理｜内存池与页表：req_to_token、token_to_kv 与 page size](./07-memory-pool.md)。radix 树的匹配、加锁、驱逐，留给 [SGL-08｜原理｜RadixAttention：基数树的匹配、插入、加锁与驱逐](./08-radix-attention.md)。这一篇的参数怎么和别的参数一起按顺序调，留给 [SGL-17｜实战｜参数调优手册：从日志倒推配置](./17-tuning.md)。
 
-# 第 1 章 · 问题：调度日志里的数字为什么对不上直觉
+# 第 1 章 问题：调度日志里的数字为什么对不上直觉
 
 我们第一次盯 SGLang 的运行日志时，困惑几乎都落在调度器身上：
 
@@ -38,7 +38,7 @@
 | 长 prompt 被切开后怎么接着算、会不会被饿死 | 2.5 |
 | 优先级调度什么时候真的抢占、代价多大 | 2.6 |
 
-# 第 2 章 · 原理：一轮循环、一个预算、一条锯齿
+# 第 2 章 原理：一轮循环、一个预算、一条锯齿
 
 ## 2.1 一轮循环：prefill 优先，decode 兜底
 
@@ -70,8 +70,8 @@ admit           = total_tokens < remaining_total
 
 空闲加可驱逐，是这一刻 KV 池在物理上最多能腾出多少 token：树里没人引用的节点随时可以驱逐，对新请求来说和空闲等价。total_offset 是调度器已经许出去的承诺，由两部分组成：
 
-- **在跑请求的未来需求。**构造 PrefillAdder 时，对 running 里每条请求累加 min(max_new_tokens − len(output_ids), 4096) × new_token_ratio，见 [schedule_policy.py:795](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/schedule_policy.py#L795)。设了 ignore_eos 的请求一定会跑满，ratio 取 1。
-- **本批已收请求。**每收一条，[reserve](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/prefill_budget.py#L62) 把「输入（按页向上取整）+ 1 页 + 输出预留」加进 total_offset，其中输出预留取 min(max_new_tokens, 4096)，这一刻不打折。
+- **在跑请求的未来需求**。构造 PrefillAdder 时，对 running 里每条请求累加 min(max_new_tokens − len(output_ids), 4096) × new_token_ratio，见 [schedule_policy.py:795](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/schedule_policy.py#L795)。设了 ignore_eos 的请求一定会跑满，ratio 取 1。
+- **本批已收请求**。每收一条，[reserve](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/prefill_budget.py#L62) 把「输入（按页向上取整）+ 1 页 + 输出预留」加进 total_offset，其中输出预留取 min(max_new_tokens, 4096)，这一刻不打折。
 
 ![准入只看一个数：remaining_total = 空闲 + 可驱逐 − 已承诺](assets/05-scheduler/fig-02.svg)
 
@@ -189,7 +189,7 @@ vLLM v1 的调度器不分 prefill 轮和 decode 轮，每一步只有一个 tok
 
 ![一个预算对两个预算，两种排序对九种](assets/05-scheduler/fig-04.svg)
 
-# 第 3 章 · 源码走读：调度一轮的 20 个落脚点
+# 第 3 章 源码走读：调度一轮的 20 个落脚点
 
 按一轮循环里被调用的顺序排。行号对应主干 8fabf5e，链接直达。
 
@@ -216,7 +216,7 @@ vLLM v1 的调度器不分 prefill 轮和 decode 轮，每一步只有一个 tok
 | 19 | [common.py:271 checkpoint_kv_cache](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/common.py#L271) | prefill 段算完插进树、推进 prefix_len；调用点在 batch_result_processor.py:394 和 :495 |
 | 20 | [metrics_reporter.py:754](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler_components/metrics_reporter.py#L754) | Prefill batch 日志；:963 是 Decode batch，默认每 40 步一条 |
 
-# 第 4 章 · 实验：在 CPU 上把调度器跑起来
+# 第 4 章 实验：在 CPU 上把调度器跑起来
 
 模拟器是单线程、无 overlap、page_size 为 1，单步耗时借用 SGL-03 的 Roofline 模型，KV 池容量借用 SGL-02 的账本，时间数字只用来排序和对比。准入、排序、retract、抢占的判定逻辑按源码逐条复刻，日志字段和线上一致，可以拿线上日志来对照着读。
 
@@ -322,7 +322,7 @@ python3 sim_scheduler.py --workload random --num 400 --out 1024 --max-total-toke
 
 > 💡 **实验记录**：五个实验各跑了一遍，又做了三个改动：把 --max-total-tokens 降到 60000 跑优先级场景，被抢请求的 #cached-token 变成了 0。把 4.5 的 --out 改成 4096，每批 #new-seq 明显掉下来。给 4.1 加 --schedule-policy lof 做对照。命令和期望输出见 [README.md](../05-scheduler/README.md)，实现见 [sim_scheduler.py](../05-scheduler/sim_scheduler.py)，文件头注释列了每个函数对应的源码行。
 
-# 第 5 章 · 调过的参数和踩过的坑
+# 第 5 章：调过的参数和踩过的坑
 
 ## 5.1 动过的参数
 
@@ -362,7 +362,7 @@ python3 sim_scheduler.py --workload random --num 400 --out 1024 --max-total-toke
 
 另一个感受是，大部分「调度策略」的收益取决于负载形状，策略本身反倒次要。fcfs 和 lpm 谁好，取决于到达顺序；conservativeness 取多少，取决于 max_new_tokens 和实际输出之比。模拟器能在几秒钟里把这些对照跑出来，比在 GPU 上一档一档压测便宜得多，上线前先用线上请求的长度分布喂一遍，能省掉大半试错。
 
-# 第 6 章 · 上线核对和下一步
+# 第 6 章：上线核对和下一步
 
 > 📌 **上线前逐条核对**
 > - 讲得清一轮循环的顺序：stash chunked、合并上轮 prefill、filter、prefill 优先、decode 兜底

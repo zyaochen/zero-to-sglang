@@ -16,13 +16,13 @@
 >
 > **代码**：[zero-to-sglang/18-observability](../18-observability)。scrape_metrics.py 按 histogram_quantile 的规则估分位数并给出诊断码，reqstats.py 把慢请求对回同一时刻的 batch 日志，trace_summary.py 判定 LAUNCH_BOUND、CPU_GAP 或 GPU_BOUND，whatif.py 估几种改法的收益，profile.sh 在真机上一次采齐。夹具重跑字节级一致，另有 41 个测试用例。只用标准库，行号按主干 8fabf5e 核对。
 
-# 导读 · 结论先行
+# 导读：结论先行
 
 1. **四层各答一个问题。**/metrics 回答服务整体慢没慢、慢在排队还是前向。ReqTimeStats 回答这一条请求慢在哪、进来时服务端什么状态。torch profiler 回答一步前向里 GPU 在忙什么、空着的时候在等谁。nsys 回答一层里哪个 kernel 占了多少。往下一层，时间范围变窄，开销变大，证据变硬。
-2. **指标要做差。**Counter 和直方图都是从启动开始累计的，单次抓取看到的是平均掉的历史；两次抓取做差得到的是这段时间。窗口长度不用自己记，调度器把每一秒都记在某个阶段上，各阶段加起来就是墙钟。直方图的分位数是桶内线性插值，p99 落在 (1, 2] 里时误差能到半个桶。
-3. **日志能对齐状态。**ReqTimeStats 给出每条请求的排队、前向和进入时刻，Decode batch 行每 40 步打一次 running、queue、usage 和 cuda graph。两边按时间戳对上，就知道这条请求是在什么样的 batch 里跑完的。
-4. **相关靠指标和日志，因果靠 trace。**排队、前向变慢、cuda graph False 同时出现，可它们可能都是同一个原因的结果。一段 trace 里看 GPU 空闲比例和 launch 到开跑的间隔，就能判断 eager 有没有让 GPU 等 CPU；8B 单卡 bs 206 时 GPU 前向远长于发射，eager 不花钱。
-5. **定位以后先算账。**根因是容量时，加副本和限流治排队，mixed 和小 chunk 治 ITL 尖峰，prefill 干扰 decode 的根本解法是 PD 分离。几个办法先在模拟器上比方向和量级，再上真机。
+2. **指标要做差**。Counter 和直方图都是从启动开始累计的，单次抓取看到的是平均掉的历史；两次抓取做差得到的是这段时间。窗口长度不用自己记，调度器把每一秒都记在某个阶段上，各阶段加起来就是墙钟。直方图的分位数是桶内线性插值，p99 落在 (1, 2] 里时误差能到半个桶。
+3. **日志能对齐状态**。ReqTimeStats 给出每条请求的排队、前向和进入时刻，Decode batch 行每 40 步打一次 running、queue、usage 和 cuda graph。两边按时间戳对上，就知道这条请求是在什么样的 batch 里跑完的。
+4. **相关靠指标和日志，因果靠 trace**。排队、前向变慢、cuda graph False 同时出现，可它们可能都是同一个原因的结果。一段 trace 里看 GPU 空闲比例和 launch 到开跑的间隔，就能判断 eager 有没有让 GPU 等 CPU；8B 单卡 bs 206 时 GPU 前向远长于发射，eager 不花钱。
+5. **定位以后先算账**。根因是容量时，加副本和限流治排队，mixed 和小 chunk 治 ITL 尖峰，prefill 干扰 decode 的根本解法是 PD 分离。几个办法先在模拟器上比方向和量级，再上真机。
 
 ![一条慢请求从上往下追四层：指标看整体，日志看单条，trace 看一步，nsys 看一层](assets/18-observability/fig-01.svg)
 
@@ -30,7 +30,7 @@
 
 **📎 与系列其他文档的分工**：TTFT、ITL、吞吐的定义和压测方法，见 [SGL-03｜上手｜指标与压测：TTFT、TPOT、ITL 与 goodput](./03-bench.md)。调度器、准入和 retract，见 [SGL-05｜原理｜调度器：waiting、running 与 KV 预算](./05-scheduler.md)。chunked prefill 和 mixed chunk，见 [SGL-06｜原理｜Chunked prefill：切块大小、mixed chunk 与 TTFT / ITL 的取舍](./06-chunked-prefill.md)。overlap 调度和 CUDA Graph，见 [SGL-09｜原理｜Overlap 调度与 CUDA Graph：把 CPU 开销藏到 GPU 后面](./09-overlap-cudagraph.md)。PD 分离，见 [SGL-15｜原理｜PD 分离：prefill 和 decode 拆到两组卡上](./15-pd-disagg.md)。路由和多副本，见 [SGL-19｜实战｜集群与 RL rollout：路由、权重同步与长尾](./19-cluster-rl.md)。从日志倒推参数，见 [SGL-17｜实战｜参数调优手册：从日志倒推配置](./17-tuning.md)。这一篇讲怎么拿到证据、怎么读，参数怎么改回到这些篇。
 
-# 第 1 章 · 问题：慢的时候，数据很多，结论很少
+# 第 1 章 问题：慢的时候，数据很多，结论很少
 
 我们线上出问题时常见的情形：
 
@@ -60,7 +60,7 @@
 | 定位到容量以后怎么选办法 | 2.8、4.5 |
 | 真机上一次采齐所有数据 | 4.6 |
 
-# 第 2 章 · 原理：四层数据各从哪来，能回答什么
+# 第 2 章 原理：四层数据各从哪来，能回答什么
 
 ## 2.1 直方图的分位数：桶内线性插值，尾巴落在哪个桶决定误差
 
@@ -74,7 +74,7 @@ SGLang 的延迟指标都是 Prometheus 直方图：每个桶是一个累计计�
 
 这三组都能在启动时改：--bucket-time-to-first-token、--bucket-inter-token-latency、--bucket-e2e-request-latency[（fields/observability.py:104）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/observability.py#L104)，按自己的 SLO 在阈值附近加密，比如 TTFT 的 SLO 是 1.5 s，就在 1 到 2 之间放 1.2、1.4、1.5、1.6、1.8。排队直方图的桶写死在源码里[（:838）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/observability/metrics_collector.py#L838)，1 s 以后是 1、2、3、4、5、10，改不了，要精确值只能读逐请求日志（2.4 节）。桶多了每个标签组合的时间序列跟着多，按需加，别一口气加几十个。
 
-ITL 和 TPOT 的口径不一样，这是第 1 章「TPOT 正常却一卡一卡」的来源。ITL 在每次往客户端吐 token 时记一次：两次输出之间的间隔除以这次新出的 token 数，再按 token 数重复记那么多次[（:2161）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/observability/metrics_collector.py#L2161)，一个 50 万 token 的窗口就有 50 万个样本，每一次卡顿都留在分布里。
+ITL 和 TPOT 的口径不一样，这是第 1 章「TPOT 正常却一卡一卡」的来源。ITL 在每次往客户端吐 token 时记一次：两次输出之间的间隔除以这次新出的 token 数，再按 token 数重复记那么多次[（:2161）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/observability/metrics_collector.py#L2161)，一个 500k token 的窗口就有 50 万个样本，每一次卡顿都留在分布里。
 
 TPOT 是每条请求记一个：（完成时刻 − 首 token 时刻）÷（输出长度 − 1）（:2057），一条请求里有一次 1.7 s 的停顿、其余 250 步各 20 ms，TPOT 只有 27 ms。夹具后半段 ITL p99 388 ms，TPOT p99 96 ms，差 4.1 倍，多出来的就是 prefill 插进来时 decode 停下的那几步。流式输出的体验看 ITL，算每条请求平均多快看 TPOT，两者对不上时先怀疑 prefill 干扰（[SGL-06｜原理｜Chunked prefill：切块大小、mixed chunk 与 TTFT / ITL 的取舍](./06-chunked-prefill.md)）。
 
@@ -203,7 +203,7 @@ profiling 两边都走 HTTP 接口：vLLM 用 --profiler-config 配好输出目�
 
 ![指标默认开关不同，命名大体平行](assets/18-observability/fig-06.svg)
 
-# 第 3 章 · 源码走读：四层数据的 18 个出处
+# 第 3 章 源码走读：四层数据的 18 个出处
 
 前 8 个是指标：直方图的定义和桶、ITL 的记法、调度阶段和 GPU 时间两个计数器、CUDA graph 计数、overlap 下的同步点、恒为 0 的 utilization。中间 5 个是日志：ReqTimeStats 的打印和口径、PD 的 attempts、batch 行。后 5 个是 trace 和开关。行号都对应主干 8fabf5e。
 
@@ -232,7 +232,7 @@ profiling 两边都走 HTTP 接口：vLLM 用 --profiler-config 配好输出目�
 
 第二遍顺着调度循环读 6、8、7、14：每一轮先进 recv_requests，再 get_next_batch_to_run、run_batch，回头 process_batch_result 时先同步；decode 步记一次图计数，每 40 步打一行 Decode batch。这一遍读完，scrape_metrics 输出里「调度循环的时间去向」那一段每个数字都能对上源码。9 和 10 两处记住结论就行：线上要看 GPU 忙不忙，得开 device timer，别看 utilization。
 
-# 第 4 章 · 实验：用配套脚本从指标追到 kernel
+# 第 4 章 实验：用配套脚本从指标追到 kernel
 
 配套目录有四个脚本，按观测的层次排。夹具是一台 Qwen3-8B / 1×H100 的服务，输入 1024 到 2048、输出 128 到 256，前 45 s 每秒 8 条，后 45 s 每秒 14 条，decode 图上限 160。metrics_t0.txt 和 metrics_t1.txt 是 45 s 和 90 s 两次 /metrics 抓取，按 8fabf5e 的指标名和标签构造，指标的含义见官方的生产指标文档[[17]](https://docs.sglang.io/docs/references/production_metrics)。
 
@@ -603,7 +603,7 @@ OK
 
 > 💡 **实验记录**：四个脚本的全部参数和期望输出见 [README.md](../18-observability/README.md)，真机采集见 [profile.sh](../18-observability/profile.sh)，41 个边界用例见 [test_obs.py](../18-observability/test_obs.py)，包括多 rank 求和、转义引号的标签、+Inf 桶、空直方图、跨时区的日志、PD 两种格式的 ReqTimeStats、unified 下 attempts 恒为 0、CUDA graph 回放下的 CPU_GAP 和 gzip 与列表两种 trace 格式。
 
-# 第 5 章 · 调过的开关和踩过的坑
+# 第 5 章：调过的开关和踩过的坑
 
 ## 5.1 碰过的开关
 
@@ -626,29 +626,29 @@ OK
 
 ## 5.2 踩过的坑
 
-> 💡 **踩过的坑**：**我们曾拿 /metrics 的单次抓取看最近的状态。**Counter 和直方图都是从启动累计的，服务跑了一天，最后十分钟的变化在累计值里几乎看不出来。后来在 Prometheus 里用 rate(...[5m])，手里只有 curl 时抓两次做差，并先确认 num_requests_total 在涨、中间没重启。
+> 💡 **踩过的坑**：**我们曾拿 /metrics 的单次抓取看最近的状态**。Counter 和直方图都是从启动累计的，服务跑了一天，最后十分钟的变化在累计值里几乎看不出来。后来在 Prometheus 里用 rate(...[5m])，手里只有 curl 时抓两次做差，并先确认 num_requests_total 在涨、中间没重启。
 
-> 💡 **踩过的坑**：**把 histogram_quantile 的 p99 当成精确值。**尾巴落在 (1, 2] 这种宽桶里时，估值只取决于有多少样本超过 1 s，夹具里排队 p99 估 1.95 s，逐请求日志里是 1.61 s。现在 SLO 告警的阈值附近都加密桶，要精确值就读 ReqTimeStats。
+> 💡 **踩过的坑**：**把 histogram_quantile 的 p99 当成精确值**。尾巴落在 (1, 2] 这种宽桶里时，估值只取决于有多少样本超过 1 s，夹具里排队 p99 估 1.95 s，逐请求日志里是 1.61 s。现在 SLO 告警的阈值附近都加密桶，要精确值就读 ReqTimeStats。
 
-> 💡 **踩过的坑**：**用 TPOT 判断流式体验。**TPOT 每条请求记一个平均值，一次 1.7 s 的停顿摊到 250 个 token 上只剩 7 ms。现在用户感到的卡顿看 ITL 的 p99 和最大值，夹具后半段两者差 4.1 倍。
+> 💡 **踩过的坑**：**用 TPOT 判断流式体验**。TPOT 每条请求记一个平均值，一次 1.7 s 的停顿摊到 250 个 token 上只剩 7 ms。现在用户感到的卡顿看 ITL 的 p99 和最大值，夹具后半段两者差 4.1 倍。
 
-> 💡 **踩过的坑**：**看到 process_batch_result 占九成就去优化结果处理。**overlap 调度下它一开头就同步等 GPU，GPU 越忙占比越高。后来 CPU 实际花的时间看 run_batch、get_next_batch_to_run、recv_requests 这几项，调度进程 CPU 时间接近 1 也只是忙等。
+> 💡 **踩过的坑**：**看到 process_batch_result 占九成就去优化结果处理**。overlap 调度下它一开头就同步等 GPU，GPU 越忙占比越高。后来 CPU 实际花的时间看 run_batch、get_next_batch_to_run、recv_requests 这几项，调度进程 CPU 时间接近 1 也只是忙等。
 
-> 💡 **踩过的坑**：**拿 sglang:utilization 做 GPU 利用率告警。**8fabf5e 上它恒为 0，PD prefill 节点恒为 −1。现在要看 GPU 忙不忙，起服务时设 SGLANG_ENABLE_METRICS_DEVICE_TIMER=1，看 fwd_occupancy 和 forward_execution_seconds_total。
+> 💡 **踩过的坑**：**拿 sglang:utilization 做 GPU 利用率告警**。8fabf5e 上它恒为 0，PD prefill 节点恒为 −1。现在要看 GPU 忙不忙，起服务时设 SGLANG_ENABLE_METRICS_DEVICE_TIMER=1，看 fwd_occupancy 和 forward_execution_seconds_total。
 
-> 💡 **踩过的坑**：**开了 DP attention 却只看 TP0 的指标。**默认只有 TP0 记请求级指标，各 DP rank 的排队和吞吐差异全被藏起来，一个 rank 堵住时总量看上去正常。后来开了 --enable-metrics-for-all-schedulers，按 rank 分开看。
+> 💡 **踩过的坑**：**开了 DP attention 却只看 TP0 的指标**。默认只有 TP0 记请求级指标，各 DP rank 的排队和吞吐差异全被藏起来，一个 rank 堵住时总量看上去正常。后来开了 --enable-metrics-for-all-schedulers，按 rank 分开看。
 
-> 💡 **踩过的坑**：**把同时出现当成了因果。**排队、前向变慢、cuda graph False 一起出现，最顺的解释是 eager 拖慢了前向，可 40 s 那一桶在掉回 eager 之前就慢了 2.4 倍。现在先找时间上的反例，再用 trace 判定，最后才改参数。
+> 💡 **踩过的坑**：**把同时出现当成了因果**。排队、前向变慢、cuda graph False 一起出现，最顺的解释是 eager 拖慢了前向，可 40 s 那一桶在掉回 eager 之前就慢了 2.4 倍。现在先找时间上的反例，再用 trace 判定，最后才改参数。
 
-> 💡 **踩过的坑**：**我们一打开 trace 就看 kernel 排行。**排行只回答哪个 kernel 占时间最多，回答不了 GPU 是不是在等。现在先算每步 GPU 空闲比例和 launch 到开跑的间隔，判定是 LAUNCH_BOUND 还是 GPU_BOUND，再决定看排行还是看 CPU 侧。
+> 💡 **踩过的坑**：**我们一打开 trace 就看 kernel 排行**。排行只回答哪个 kernel 占时间最多，回答不了 GPU 是不是在等。现在先算每步 GPU 空闲比例和 launch 到开跑的间隔，判定是 LAUNCH_BOUND 还是 GPU_BOUND，再决定看排行还是看 CPU 侧。
 
-> 💡 **踩过的坑**：**在服务刚启动、或负载刚变的时候抓了 trace。**前几步可能还在捕获图、预热 JIT，batch 也没稳定，抓出来的是过渡态。现在等压测进入稳态再发 /start_profile，num_steps 给 10 左右，读的时候丢掉第一步和最后一步。
+> 💡 **踩过的坑**：**在服务刚启动、或负载刚变的时候抓了 trace**。前几步可能还在捕获图、预热 JIT，batch 也没稳定，抓出来的是过渡态。现在等压测进入稳态再发 /start_profile，num_steps 给 10 左右，读的时候丢掉第一步和最后一步。
 
-> 💡 **踩过的坑**：**我们让 with_stack 默认开着抓了长 trace。**不传时它是开的，trace 会大好几倍，几百 MB 的文件 Perfetto 打开都慢。现在只看 kernel 和调度阶段时，在请求体里写 "with_stack": false，要查某个 Python 调用慢再打开。
+> 💡 **踩过的坑**：**我们让 with_stack 默认开着抓了长 trace**。不传时它是开的，trace 会大好几倍，几百 MB 的文件 Perfetto 打开都慢。现在只看 kernel 和调度阶段时，在请求体里写 "with_stack": false，要查某个 Python 调用慢再打开。
 
-> 💡 **踩过的坑**：**拿 nsys 关图时的绝对耗时和线上比。**关了图以后小模型、大 TP 变成发射受限，每层都比线上慢；nsys 的结果只看同一份 trace 里的相对占比，绝对值以 torch profiler 在图模式下抓的为准。
+> 💡 **踩过的坑**：**拿 nsys 关图时的绝对耗时和线上比**。关了图以后小模型、大 TP 变成发射受限，每层都比线上慢；nsys 的结果只看同一份 trace 里的相对占比，绝对值以 torch profiler 在图模式下抓的为准。
 
-> 💡 **踩过的坑**：**把 ReqTimeStats 和 batch 行按字面时间直接对。**日志行首是本地时区的 asctime，entry_time 是 unix 墙钟，差着整数小时；batch 行 40 步才一行。后来先把时区差对掉，对出来的是附近的状态，不是那一刻的精确状态。
+> 💡 **踩过的坑**：**把 ReqTimeStats 和 batch 行按字面时间直接对**。日志行首是本地时区的 asctime，entry_time 是 unix 墙钟，差着整数小时；batch 行 40 步才一行。后来先把时区差对掉，对出来的是附近的状态，不是那一刻的精确状态。
 
 ## 5.3 我们的看法
 
@@ -660,7 +660,7 @@ OK
 
 最后是尾延迟和效率。Dean 和 Barroso 讲过，服务规模一大，用户感受到的是尾部[[23]](https://research.google/pubs/the-tail-at-scale/)，所以我们的告警和 SLO 都挂在 p99 和最大值上，不挂平均。可尾部只说明有问题，判断这台机器还有没有余量，要看效率：decode 阶段读权重和 KV 是带宽受限的，Databricks 用 MBU（实际带宽 ÷ 峰值带宽）衡量它[[24]](https://www.databricks.com/blog/llm-inference-performance-engineering-best-practices)，2.6 节 attention_decode 跑到 76% 就是一个 MBU。MBU 已经很高、延迟仍然超标时，问题在容量，加卡、限流或者拆 PD；MBU 低时，先找 GPU 空着的原因。压测时这些数怎么采，见官方的压测指南[[25]](https://docs.sglang.io/docs/developer_guide/bench_serving)和 [SGL-03｜上手｜指标与压测：TTFT、TPOT、ITL 与 goodput](./03-bench.md)。
 
-# 第 6 章 · 上线核对和下一步
+# 第 6 章：上线核对和下一步
 
 > 📌 **上线前逐条核对**
 > - 服务带 --enable-metrics 启动，Prometheus 按 15 到 30 s 抓取；面板里的分位数用 histogram_quantile 配 rate，没有直接画累计值

@@ -8,20 +8,20 @@
 >
 > **代码**：[zero-to-sglang](../README.md)，每章一个目录。CPU 模拟器和 GPU 脚本分开放，没有 GPU 也能做完大部分内核章节的练习。
 
-# 导读 · 结论先行
+# 导读：结论先行
 
-1. **SGLang 的性能主要来自调度和缓存，kernel 排第二。**RadixAttention 让共享前缀的请求复用 KV，零开销调度把 CPU 准备工作藏到 GPU 计算后面，cache-aware 路由把命中率扩展到多实例。论文在多类 LLM 程序上测到最高 6.4 倍吞吐[[1]](https://arxiv.org/abs/2312.07104)，v0.4 的零开销调度器再带来 1.1 倍吞吐，cache-aware 负载均衡最高 1.9 倍吞吐、命中率提高 3.8 倍[[2]](https://www.lmsys.org/blog/2024-12-04-sglang-v0-4/)。
-2. **先算账，后读源码。**算不出一张卡能放多少 token 的 KV、decode 为什么受显存带宽限制，读调度器时只能看到一堆 if。所以推理账本排在源码章节之前，Roofline 是全系列的公共语言[[3]](https://arxiv.org/abs/2402.16363)[[4]](https://arxiv.org/abs/2404.14294)。
-3. **读源码从 mini-sglang 起步，再切到主干。**主干 srt 目录约 38 万行，scheduler.py 一个文件 6494 行。mini-sglang 约 8 千行（README 口径是 5 千行 Python），保留了 radix cache、chunked prefill、overlap 调度和 TP 的骨架[[5]](https://github.com/sgl-project/mini-sglang)。每章先在 mini 版上看清结构，再去主干找同名逻辑。
-4. **规模化的问题都可以归结为资源拆分。**TP、DP Attention、EP 拆的是算力和显存，PD 分离拆的是 prefill 和 decode 两种负载，HiCache 拆的是 KV 的存放层级。判断标准是同一个：拆完以后瓶颈移到了哪里[[6]](https://arxiv.org/abs/2401.09670)[[7]](https://www.lmsys.org/blog/2025-05-05-large-scale-ep/)[[8]](https://www.lmsys.org/blog/2025-09-10-sglang-hicache/)。
-5. **生产能力靠指标和压测说话。**每一次调参都要在 TTFT、TPOT、吞吐和 token usage 上看到可复现的变化，看不到就不改[[9]](https://docs.sglang.io/docs/advanced_features/hyperparameter_tuning)[[10]](https://docs.sglang.io/docs/developer_guide/bench_serving)。
-6. **系列的出口是能独立读懂主干的新改动。**上游每月合进两千多个提交，学完的标准是：拿到一个新 PR，能说清它原来卡在哪、引入了什么机制、代价落在哪个负载上，并用一份可复现的 benchmark 验证[[11]](https://docs.sglang.io/docs/developer_guide/contribution_guide)。
+1. **SGLang 的性能主要来自调度和缓存，kernel 排第二**。RadixAttention 让共享前缀的请求复用 KV，零开销调度把 CPU 准备工作藏到 GPU 计算后面，cache-aware 路由把命中率扩展到多实例。论文在多类 LLM 程序上测到最高 6.4 倍吞吐[[1]](https://arxiv.org/abs/2312.07104)，v0.4 的零开销调度器再带来 1.1 倍吞吐，cache-aware 负载均衡最高 1.9 倍吞吐、命中率提高 3.8 倍[[2]](https://www.lmsys.org/blog/2024-12-04-sglang-v0-4/)。
+2. **先算账，后读源码**。算不出一张卡能放多少 token 的 KV、decode 为什么受显存带宽限制，读调度器时只能看到一堆 if。所以推理账本排在源码章节之前，Roofline 是全系列的公共语言[[3]](https://arxiv.org/abs/2402.16363)[[4]](https://arxiv.org/abs/2404.14294)。
+3. **读源码从 mini-sglang 起步，再切到主干**。主干 srt 目录约 38 万行，scheduler.py 一个文件 6494 行。mini-sglang 约 8 千行（README 口径是 5 千行 Python），保留了 radix cache、chunked prefill、overlap 调度和 TP 的骨架[[5]](https://github.com/sgl-project/mini-sglang)。每章先在 mini 版上看清结构，再去主干找同名逻辑。
+4. **规模化的问题都可以归结为资源拆分**。TP、DP Attention、EP 拆的是算力和显存，PD 分离拆的是 prefill 和 decode 两种负载，HiCache 拆的是 KV 的存放层级。判断标准是同一个：拆完以后瓶颈移到了哪里[[6]](https://arxiv.org/abs/2401.09670)[[7]](https://www.lmsys.org/blog/2025-05-05-large-scale-ep/)[[8]](https://www.lmsys.org/blog/2025-09-10-sglang-hicache/)。
+5. **生产能力靠指标和压测说话**。每一次调参都要在 TTFT、TPOT、吞吐和 token usage 上看到可复现的变化，看不到就不改[[9]](https://docs.sglang.io/docs/advanced_features/hyperparameter_tuning)[[10]](https://docs.sglang.io/docs/developer_guide/bench_serving)。
+6. **系列的出口是能独立读懂主干的新改动**。上游每月合进两千多个提交，学完的标准是：拿到一个新 PR，能说清它原来卡在哪、引入了什么机制、代价落在哪个负载上，并用一份可复现的 benchmark 验证[[11]](https://docs.sglang.io/docs/developer_guide/contribution_guide)。
 
 ![四级路线：先能跑，再看懂，再放大，最后上线和贡献](assets/00-index/fig-01.svg)
 
 **📎 与系列其他文档的分工**：本系列自成一体。原理只讲到能读懂实现为止，篇幅留给源码、参数和运维。每篇第 2 章末尾有一节「vLLM 怎么做」，把同一个问题在另一个主流引擎里的解法摆在旁边：两边选择相同，说明是问题本身决定的；选择不同，就能看清代价各自落在哪里。
 
-# 第 1 章 · 先进在哪，系列怎么组织
+# 第 1 章：先进在哪，系列怎么组织
 
 ## 1.1 先进在哪
 
@@ -85,7 +85,7 @@ SGLang Runtime（SRT）把一次推理拆到三个进程里：HTTP 服务与 Tok
 
 > 💡 **踩过的坑**：我们曾拿着一年前的博客或教程对照主干读源码。SGLang 每周合入大量改动，文件会拆分和改名，例如 CUDA Graph runner 已拆进 model_executor/runner/，内存分配器拆进 mem_cache/allocator/。现在读源码时以类名和函数名为锚点，用 grep 定位，不按旧文章里的行号找。
 
-# 第 2 章 · 二十六章清单
+# 第 2 章：二十六章清单
 
 下面四张表是系列的完整目录。源码列只写文件名，链接固定到提交 8fabf5e 的完整路径；练习列是配套仓库里的目录名，随章节发布逐个填满。
 
@@ -137,7 +137,7 @@ SGLang Runtime（SRT）把一次推理拆到三个进程里：HTTP 服务与 Tok
 
 > 🔑 **学到的**：四级共二十六章。L1 三章交付“能跑、能算、能测”，L2 七章交付“能读懂和修改 Scheduler 进程”，L3 六章交付“能为一个模型设计多卡部署方案”，L4 十章交付“能对线上问题做根因，能独立读懂和验证主干的新改动，能判断上游模型方的开源会把引擎推向哪里，并能把超大 MoE、稠密模型、混合架构模型和新一代 Qwen4 落到手头的硬件上”。
 
-# 第 3 章 · 三条读法
+# 第 3 章：三条读法
 
 同一套章节，不同岗位关心的深度不同。下图给出三条主线，主线以外的章节按需查阅。
 
@@ -157,7 +157,7 @@ SGLang Runtime（SRT）把一次推理拆到三个进程里：HTTP 服务与 Tok
 
 > 💡 **踩过的坑**：我们研究岗跳过 L1 直接读 PD 分离和大规模 EP。没有亲手压测过单机，就无法判断博客里的数字在自己的负载下能不能复现。大规模 EP 博客的每节点 52.3k 输入 token/s 是 12 个节点、2000 token 输入、特定 batch 下测得的，换了负载就得重测。
 
-# 第 4 章 · 起步前的准备
+# 第 4 章：起步前的准备
 
 ## 4.1 前置知识
 
@@ -214,7 +214,7 @@ zero-to-sglang/
 
 约定：文件名以 sim\_ 开头的是 CPU 模拟器，以 gpu\_ 开头的需要 GPU，以 .sh 结尾的是启动或压测脚本。所有脚本在文件头注明对应的 SGLang 版本。
 
-# 第 5 章 · 学习节奏、验收和下一步
+# 第 5 章：学习节奏、验收和下一步
 
 ## 5.1 节奏
 
@@ -241,7 +241,7 @@ zero-to-sglang/
 | L3 | 给一个 MoE 模型和一组 SLO，写出并行方式、是否 PD 分离、是否开投机解码和量化的方案，附账本 | 部署方案文档、关键数字的出处 |
 | L4 | 对一次线上延迟抖动给出根因，或挑一个窗口内的新 PR，复现它的收益并写清前提与代价 | trace 截图、PR 链接或草稿 |
 
-> 📌 <p><b>开始前核对</b></p><ul><li>有一张可用的 GPU，或者确认先走 CPU 练习路线</li><li>已克隆配套仓库，并能在本地跑通 02-ledger 的计算器</li><li>已在第 3 章选定一条主线，并把主线章节排进日程</li><li>讲得清 prefill 和 decode 的区别，讲不清就先读 [SGL-02｜上手｜推理账本：显存、KV 与 Roofline](./02-ledger.md) 第 2 章</li></ul>
+> 📌 <p>**开始前核对**</p><ul><li>有一张可用的 GPU，或者确认先走 CPU 练习路线</li><li>已克隆配套仓库，并能在本地跑通 02-ledger 的计算器</li><li>已在第 3 章选定一条主线，并把主线章节排进日程</li><li>讲得清 prefill 和 decode 的区别，讲不清就先读 [SGL-02｜上手｜推理账本：显存、KV 与 Roofline](./02-ledger.md) 第 2 章</li></ul>
 
 下一步：从 SGL-01 开始。每章发布后会在本页第 2 章的表格里换成文档链接。
 

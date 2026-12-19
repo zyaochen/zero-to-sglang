@@ -12,13 +12,13 @@
 >
 > **代码**：[zero-to-sglang/11-parallelism](../11-parallelism)。sim_parallel.py 重写并行参数解析，逐层累加每卡显存、KV 容量和通信字节。eplb_sim.py 是 EPLB 的纯 Python 移植，和 deepseek-ai/EPLB README 的例子逐位一致。tbo_sim.py 移植 TBO 的切分逻辑，用屋顶线模型估开关得失。只用标准库，几秒跑完，行号按主干 8fabf5e 核对。
 
-# 导读 · 结论先行
+# 导读：结论先行
 
 1. **所有并行维度都从 tp 推出来。**--tp 是总卡数（单个 DP 组内），attn_tp = tp ÷ attn_dp ÷ attn_cp，moe_tp = tp ÷ ep ÷ moe_dp。DP Attention 和 EP 不额外加卡，只改变同一组卡上注意力和 MoE 各自怎么切。
-2. **MLA 在 TP 下 KV 会复制。**MLA 每层每 token 只存一份 576 维的 latent，不分头，切 TP 时每张卡都要存完整的一份。TP8 等于 KV 存 8 遍，整组只挂得住 50 万 token。DP Attention 让每张卡跑完整的注意力、各管各的请求，KV 不复制，容量乘 5 倍以上。
-3. **FFN 前后的通信有三种形状。**TP 是两次 all-reduce。DP Attention 加 MoE TP 是 gather 加 scatter，均匀时字节减半。DeepEP 只把 token 发给它真正选中的专家，消息字节和 EP 规模无关，跨节点时吃的是 RDMA 带宽。
-4. **EP 越大，负载不均越伤。**合成负载下 EP32 不做均衡时最忙卡是平均的 2.5 倍，MoE 层被拖慢 2.5 倍。EPLB 给热专家多放副本再装箱，能把这个倍数压到 1.1 到 1.2；统计窗口一旦过期，收益会掉光，所以要周期重排。
-5. **TBO 只在大 batch 时赚。**把一批切两半，一半算的时候另一半的 token 在网上飞。小 batch 时专家和注意力卡在读权重，切两半各读一遍，计算接近翻倍，通信又短，藏不住。LMSYS 实测每卡 32 时慢 27%，256 时快 25.5%。
+2. **MLA 在 TP 下 KV 会复制**。MLA 每层每 token 只存一份 576 维的 latent，不分头，切 TP 时每张卡都要存完整的一份。TP8 等于 KV 存 8 遍，整组只挂得住 500k token。DP Attention 让每张卡跑完整的注意力、各管各的请求，KV 不复制，容量乘 5 倍以上。
+3. **FFN 前后的通信有三种形状**。TP 是两次 all-reduce。DP Attention 加 MoE TP 是 gather 加 scatter，均匀时字节减半。DeepEP 只把 token 发给它真正选中的专家，消息字节和 EP 规模无关，跨节点时吃的是 RDMA 带宽。
+4. **EP 越大，负载不均越伤**。合成负载下 EP32 不做均衡时最忙卡是平均的 2.5 倍，MoE 层被拖慢 2.5 倍。EPLB 给热专家多放副本再装箱，能把这个倍数压到 1.1 到 1.2；统计窗口一旦过期，收益会掉光，所以要周期重排。
+5. **TBO 只在大 batch 时赚**。把一批切两半，一半算的时候另一半的 token 在网上飞。小 batch 时专家和注意力卡在读权重，切两半各读一遍，计算接近翻倍，通信又短，藏不住。LMSYS 实测每卡 32 时慢 27%，256 时快 25.5%。
 
 ![DeepSeek-V3 一层在 8 张 H200 上的三种切法](assets/11-parallelism/fig-01.svg)
 
@@ -26,7 +26,7 @@
 
 **📎 与系列其他文档的分工**：本篇讲 TP、DP Attention、EP 三种切法怎么组合，MoE 路由和集合通信只讲到能算通信量为止。KV 池的大小怎么从显存推出来，见 [SGL-07｜原理｜内存池与页表：req_to_token、token_to_kv 与 page size](./07-memory-pool.md)。CUDA Graph 的捕获和补齐，见 [SGL-09｜原理｜Overlap 调度与 CUDA Graph：把 CPU 开销藏到 GPU 后面](./09-overlap-cudagraph.md)。注意力后端在每卡头数变化后怎么选，见 [SGL-10｜原理｜注意力后端：FlashInfer、FA3、Triton、TRTLLM 怎么选、怎么接进 CUDA Graph](./10-attention-backend.md)。FP8 块量化本身，留给 [SGL-12｜原理｜量化：FP8、INT4 与 KV 量化怎么选](./12-quantization.md)。PD 分离的 KV 传输和调度，留给 [SGL-15｜原理｜PD 分离：prefill 和 decode 拆到两组卡上](./15-pd-disagg.md)。多机部署、路由器和 RL rollout，留给 [SGL-19｜实战｜集群与 RL rollout：路由、权重同步与长尾](./19-cluster-rl.md)。
 
-# 第 1 章 · 问题：同样 8 张卡，切法不同差出几倍
+# 第 1 章 问题：同样 8 张卡，切法不同差出几倍
 
 线上常见的情形：
 
@@ -55,7 +55,7 @@
 | TBO 怎么切、什么时候赚 | 2.11、4.10、4.11 |
 | 单机、多机、PD 分离各用什么组合 | 2.12、2.13 |
 
-# 第 2 章 · 原理：三把刀各切什么，账怎么算
+# 第 2 章 原理：三把刀各切什么，账怎么算
 
 ## 2.1 并行维度：一切从 tp 推出来
 
@@ -106,7 +106,7 @@ KV 是这一节的重点。GQA 模型切 TP 时 KV 头跟着切，每卡头数 =
 
 MLA 不一样：DeepSeek-V2 把 K 和 V 压成一个 512 维的 latent 加 64 维的 RoPE key，所有头共享这一份[[5]](https://arxiv.org/abs/2405.04434)。它没有「头」可以切，TP8 时 8 张卡各存一份完整的 latent。每 token 每层 576 × 2 字节，61 层是 68.6 KB，在 TP8 下整组实际花了 8 × 68.6 KB 存一个 token。
 
-DP Attention 的出发点就在这里。每张卡跑完整的注意力、只管分给自己的请求，KV 不复制，代价是注意力权重复制 attn_dp 份。DeepSeek-V3 的 MLA 权重一层约 187M 参数，FP8 下 61 层共 11.4 GB，复制 8 份每卡多 9 GB。H200 上换来的是整组 KV 从 50 万 token 涨到 256 万。这笔账在 MLA 模型上几乎总是划算的；在 GQA 模型上就不一定，Llama-3.1-70B 在 TP8 下 KV 本来就不复制，开 attn_dp2 只会让每卡权重变大、容量变小（见 4.1）。
+DP Attention 的出发点就在这里。每张卡跑完整的注意力、只管分给自己的请求，KV 不复制，代价是注意力权重复制 attn_dp 份。DeepSeek-V3 的 MLA 权重一层约 187M 参数，FP8 下 61 层共 11.4 GB，复制 8 份每卡多 9 GB。H200 上换来的是整组 KV 从 500k token 涨到 256 万。这笔账在 MLA 模型上几乎总是划算的；在 GQA 模型上就不一定，Llama-3.1-70B 在 TP8 下 KV 本来就不复制，开 attn_dp2 只会让每卡权重变大、容量变小（见 4.1）。
 
 SGLang Cookbook 的 DeepSeek-V3 页面把 --tp 8 --attn-dp-size 8 列为高吞吐配置[[6]](https://docs.sglang.io/cookbook/intro)，同时说明它不适合低延迟场景：DP Attention 下单条请求只用一张卡的注意力算力，并发低时每张卡都吃不饱。
 
@@ -261,7 +261,7 @@ SGLang 的对应参数是 attn_dp_size 开注意力 DP，load_balance_method 选
 
 ![能力集合接近，均衡粒度不同](assets/11-parallelism/fig-06.svg)
 
-# 第 3 章 · 源码走读：从 --tp 到一次 MoE 层前向的 18 个落脚点
+# 第 3 章 源码走读：从 --tp 到一次 MoE 层前向的 18 个落脚点
 
 前 9 行是启动时的参数解析，后 9 行是运行时。路径相对 python/sglang/srt/。
 
@@ -288,7 +288,7 @@ SGLang 的对应参数是 attn_dp_size 开注意力 DP，load_balance_method 选
 
 读 DeepSeek 的 MoE 层，从 deepseek_v2.py 的 forward 进去，\_enable_a2a_moe 决定走 forward_normal（:1303）还是 forward_deepep（:1527）[（deepseek_v2.py:999）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/models/deepseek_v2.py#L999)。forward_deepep 里依次是 gate、select_experts、dispatcher.dispatch、experts、dispatcher.combine，加上共享专家，TBO 的 6 段就是按这几个调用切开的。
 
-# 第 4 章 · 实验：在 CPU 上算显存、通信和负载
+# 第 4 章 实验：在 CPU 上算显存、通信和负载
 
 实验都在 CPU 上跑，只用标准库。参数解析、FP8 整除、DP 补齐、EPLB 和 TBO 切分是按源码逐行移植的，结果应该和真实启动一致。显存和容量按结构累加，权重应该和日志差在 1 GB 以内。通信和 TBO 的耗时是粗估模型，用来看趋势和量级。
 
@@ -323,7 +323,7 @@ Llama-3.1-70B  bf16 权重  H100 SXM
 
 先看 H200 那四行。TP8 到 TP8 + attn_dp8，注意力从 2.2 GB 涨到 11.4 GB，emb+lm 从 0.46 涨到 3.71（每卡一份完整的 lm_head），每卡 token 从 497k 掉到 321k，但复制从 8 份变 1 份，整组 token 从 50 万涨到 256 万。再往右两行，稠密层和共享专家也复制，每卡再多 3 GB，整组降到 219 万，仍是 TP 的 4.4 倍。
 
-H100 的三行说明了大规模 EP 的显存为什么反而更宽裕：TP16 每卡只有 43 GB 权重，但 KV 存 16 份，整组只有 36 万 token；EP32 加 32 冗余，路由专家摊到每卡 23 GB，合计 42 GB，和 TP16 差不多，整组却能挂 1190 万 token，是 TP16 的 33 倍。Llama-3.1-70B 那两行是反例：KV 本来不复制，开 attn_dp2 每卡 token 减半还多，整组反而少了 7%。
+H100 的三行说明了大规模 EP 的显存为什么反而更宽裕：TP16 每卡只有 43 GB 权重，但 KV 存 16 份，整组只有 360k token；EP32 加 32 冗余，路由专家摊到每卡 23 GB，合计 42 GB，和 TP16 差不多，整组却能挂 11.9M token，是 TP16 的 33 倍。Llama-3.1-70B 那两行是反例：KV 本来不复制，开 attn_dp2 每卡 token 减半还多，整组反而少了 7%。
 
 ## 4.2 rank 编号和参数校验
 
@@ -569,7 +569,7 @@ DeepSeek-V3 prefill，EP32（4 节点），每卡 16384 token
 
 decode 那张表把 2.11 的道理摆成了数字：bs=8 时计算 195 μs，切两半变成 383 μs，通信只有 61 μs，藏不住，变慢 33%；bs=256 时两半计算 630 μs，两半通信 1050 μs，开 TBO 后耗时由通信决定，计算完全藏进去，快 48%。拐点在 32 到 64 之间，和 LMSYS 的实测方向一致，幅度偏乐观：模型假设通信能完美藏住，也没算两个 micro-batch 各自一份的 kernel 尾部空转。
 
-prefill 关 TBO 的折算是每节点 5.2 万 token/s，和 LMSYS 实测的 5.0 万到 5.8 万（开了 TBO）同量级；开 TBO 的 8.8 万明显偏高。模型只算了大 GEMM 和注意力，norm、RoPE、gate、量化这些小算子都没算；normal kernel 发送前算 layout、CPU 等接收计数这部分也藏不住。实测收益 27% 到 35%，比 69% 的理想上限低一半，是正常的。
+prefill 关 TBO 的折算是每节点 52k token/s，和 LMSYS 实测的 5.0 万到 5.8 万（开了 TBO）同量级；开 TBO 的 8.8 万明显偏高。模型只算了大 GEMM 和注意力，norm、RoPE、gate、量化这些小算子都没算；normal kernel 发送前算 layout、CPU 等接收计数这部分也藏不住。实测收益 27% 到 35%，比 69% 的理想上限低一半，是正常的。
 
 > 💡 **实验记录**：各场景都跑了一遍，又做了三个改动：在 sim_parallel.py 的 memory 场景里给 Qwen3-235B 加一行 --tp 8 --attn-dp-size 4，看 KV 复制和整组容量怎么变，弄清了为什么 attn_dp 超过 tp ÷ kv_heads 以后就没有收益。在 eplb_sim.py 的 make_load 里把组间热度的差距调大一倍，比较分层和全局两种策略的均衡度差距会不会变大。在 tbo_sim.py 的 HW 里把 comm_fixed_us 从 15 改成 40（模拟更慢的网络），看 decode 的拐点往哪边移。命令和期望输出见 [README.md](../11-parallelism/README.md)，边界用例见 [test_parallel.py](../11-parallelism/test_parallel.py)。
 
@@ -607,7 +607,7 @@ python3 tests/test_low_latency.py
 
 bench_serving 的参数说明见 Bench Serving Guide[[20]](https://docs.sglang.io/docs/developer_guide/bench_serving)，profile 的方法见 Benchmark and Profiling[[21]](https://docs.sglang.io/docs/developer_guide/benchmark_and_profiling)。第 3 步导出的 logical_count 先拿到 eplb_sim.py 里算一下均衡度，低于 0.6 再考虑开 EPLB。第 4 步至少分三档并发，找到自己负载下的拐点。
 
-# 第 5 章 · 调过的参数和踩过的坑
+# 第 5 章：调过的参数和踩过的坑
 
 ## 5.1 动过的参数
 
@@ -663,7 +663,7 @@ MLA 让 DP Attention 从一个可选项变成了 DeepSeek 系模型高吞吐部�
 
 另一个方向是 MegaScale-Infer 那样把注意力和专家拆开部署，各自扩展[[17]](https://arxiv.org/abs/2504.02263)。在我们看来，对大多数团队，单机 8 卡的 DP Attention 加 EP 已经能拿到大部分收益，跨节点的大规模 EP 要配 PD 分离、EPLB、TBO 一整套，值不值得做取决于流量是否大到能把每卡 batch 撑到 128 以上。
 
-# 第 6 章 · 上线核对和下一步
+# 第 6 章：上线核对和下一步
 
 > 📌 **上线前逐条核对**
 > - 核对过启动日志里的 attn_tp、moe_tp、ep_size 和 sim_parallel.py 的推算一致，没有被 a2a 后端静默改写

@@ -1,14 +1,14 @@
 # SGL-20｜前沿｜42 天主干复盘：缓存寻址、PD 状态与投机解码的组合边界
 
-> 🎯 <p><b>遇到的问题</b>：2026 年 9 月 15 日到 10 月 26 日这 42 天，SGLang 主干合进了 2,693 个提交，平均每天约 64 个。三份发行说明列出的是结果：新模型、NVFP4、AMD 适配、更高的 decode 吞吐<a href="https://github.com/sgl-project/sglang/releases/tag/v0.5.20">[1]</a><a href="https://github.com/sgl-project/sglang/releases/tag/v0.5.21">[2]</a><a href="https://github.com/sgl-project/sglang/releases/tag/v0.5.22">[3]</a>。上线前真正要问的是另外几件事：这个数在自己的负载上能不能复现，几个新特性能不能一起开，哪一项快了以后别处是不是变慢。</p><p>答案藏在 PR 的机制里：缓存地址怎样翻译，PD 换角色时哪些状态要重建，投机 token 被拒后状态怎样回滚，权重加载怎样绕开串行 I/O。这一篇按 42 天的代码变更做一次复盘，每个主题只问三件事：原来卡在哪，PR 加了什么机制，代价落在哪。</p><p><b>主线</b>：42 天的改动收敛到三件事：同一块状态只有一个地址，状态在实例之间搬运要有协议，开关的收益由负载决定；读 PR 时只信端到端数和组合条件。</p><p><b>读完这一篇</b>：拿到发行说明，能分清哪些改动影响自己的用法。能说清融合草稿 KV、Rust TreeCore、SeaweedFS L3、PD 角色切换和 prefill_complete 怎么开、何时被拒或回退、从哪行日志确认生效。能把 kernel 加速换算成端到端预期，升级到 v0.5.22 前查清哪些项会起不来、哪些会悄悄改行为。</p><p><b>代码</b>：这一篇不另写模拟器，实验用 sglang.benchmark.serving 和启动日志完成，压测方法沿用 [SGL-03｜上手｜指标与压测：TTFT、TPOT、ITL 与 goodput](./03-bench.md)。源码链接都指向主干 8fabf5e，例如分配策略在 <a href="https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/disagg.py#L59">disagg.py:59</a>，角色切换的拒绝清单在 <a href="https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/pd_disaggregation_hook.py#L164">pd_disaggregation_hook.py:164</a>，融合草稿 KV 的判定在 <a href="https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/kv_cache_configurator.py#L1079">kv_cache_configurator.py:1079</a>，TreeCore 后端的选择在 <a href="https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/unified_cache/tree_core_registry.py#L109">tree_core_registry.py:109</a>。提交统计取自同一窗口的 git log，主干快照 bc809a3622。性能数字来自各 PR 描述和 LMSYS 博客，除特别说明外由项目方或合作方发布。</p>
+> 🎯 <p>**遇到的问题**：2026 年 9 月 15 日到 10 月 26 日这 42 天，SGLang 主干合进了 2,693 个提交，平均每天约 64 个。三份发行说明列出的是结果：新模型、NVFP4、AMD 适配、更高的 decode 吞吐<a href="https://github.com/sgl-project/sglang/releases/tag/v0.5.20">[1]</a><a href="https://github.com/sgl-project/sglang/releases/tag/v0.5.21">[2]</a><a href="https://github.com/sgl-project/sglang/releases/tag/v0.5.22">[3]</a>。上线前真正要问的是另外几件事：这个数在自己的负载上能不能复现，几个新特性能不能一起开，哪一项快了以后别处是不是变慢。</p><p>答案藏在 PR 的机制里：缓存地址怎样翻译，PD 换角色时哪些状态要重建，投机 token 被拒后状态怎样回滚，权重加载怎样绕开串行 I/O。这一篇按 42 天的代码变更做一次复盘，每个主题只问三件事：原来卡在哪，PR 加了什么机制，代价落在哪。</p><p>**主线**：42 天的改动收敛到三件事：同一块状态只有一个地址，状态在实例之间搬运要有协议，开关的收益由负载决定；读 PR 时只信端到端数和组合条件。</p><p>**读完这一篇**：拿到发行说明，能分清哪些改动影响自己的用法。能说清融合草稿 KV、Rust TreeCore、SeaweedFS L3、PD 角色切换和 prefill_complete 怎么开、何时被拒或回退、从哪行日志确认生效。能把 kernel 加速换算成端到端预期，升级到 v0.5.22 前查清哪些项会起不来、哪些会悄悄改行为。</p><p>**代码**：这一篇不另写模拟器，实验用 sglang.benchmark.serving 和启动日志完成，压测方法沿用 [SGL-03｜上手｜指标与压测：TTFT、TPOT、ITL 与 goodput](./03-bench.md)。源码链接都指向主干 8fabf5e，例如分配策略在 <a href="https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/disagg.py#L59">disagg.py:59</a>，角色切换的拒绝清单在 <a href="https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/pd_disaggregation_hook.py#L164">pd_disaggregation_hook.py:164</a>，融合草稿 KV 的判定在 <a href="https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/kv_cache_configurator.py#L1079">kv_cache_configurator.py:1079</a>，TreeCore 后端的选择在 <a href="https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/unified_cache/tree_core_registry.py#L109">tree_core_registry.py:109</a>。提交统计取自同一窗口的 git log，主干快照 bc809a3622。性能数字来自各 PR 描述和 LMSYS 博客，除特别说明外由项目方或合作方发布。</p>
 
-# 导读 · 结论先行
+# 导读：结论先行
 
-1. **缓存开始统一寻址。**普通 KV、滑窗状态、Mamba 状态和草稿 KV 原先各有各的池和编号，现在收进同一套槽位，读写时由翻译器把虚拟号换成物理号。融合草稿 KV 让 Kimi-Linear 每 rank 从 127.8 GiB 降到 90.8 GiB，前提是草稿层是稠密全注意力。
-2. **L3 读回不总比重算快。**SeaweedFS 作 L3 时，13.2K token 前缀的 TTFT 从 31.9 秒降到 6.83 秒；同一张 A10 上，约 25K token 以下的前缀直接重算仍可能更快。开不开 L3，看前缀长度分布和存储链路。
-3. **PD 从部署拓扑变成控制面。**实例空闲时可以在线换角色，decode 端的 KV 可以推迟到 prefill 算完再分配，两侧 TP 可以不对称。推迟分配让吞吐涨 26.8%、p95 TTFT 降一半，代价是 p99 ITL 涨 92.77%，所以保持 opt-in。
-4. **投机解码的难点转到组合上。**DCP + MTP 把 GLM-5.3 的生成吞吐从 1041 提到 1876 tok/s，HiSparse 和 Mamba 也接上了投机；同时 PD 角色切换、prefill_complete、HiCache 等组合在启动时被明确拒绝。拒绝清单本身就是能力矩阵。
-5. **kernel 倍数到端到端会大幅缩水。**NVFP4 KV 的单步注意力 kernel 快 1.355 倍，整段 decode 只快 4.2%，开 MTP 反而慢 8.2%；Vera Rubin 上 split-KV 局部快 20%，再翻倍路数端到端只多 1.9%。读 PR 时把两类数分开记。
+1. **缓存开始统一寻址**。普通 KV、滑窗状态、Mamba 状态和草稿 KV 原先各有各的池和编号，现在收进同一套槽位，读写时由翻译器把虚拟号换成物理号。融合草稿 KV 让 Kimi-Linear 每 rank 从 127.8 GiB 降到 90.8 GiB，前提是草稿层是稠密全注意力。
+2. **L3 读回不总比重算快**。SeaweedFS 作 L3 时，13.2K token 前缀的 TTFT 从 31.9 秒降到 6.83 秒；同一张 A10 上，约 25K token 以下的前缀直接重算仍可能更快。开不开 L3，看前缀长度分布和存储链路。
+3. **PD 从部署拓扑变成控制面**。实例空闲时可以在线换角色，decode 端的 KV 可以推迟到 prefill 算完再分配，两侧 TP 可以不对称。推迟分配让吞吐涨 26.8%、p95 TTFT 降一半，代价是 p99 ITL 涨 92.77%，所以保持 opt-in。
+4. **投机解码的难点转到组合上**。DCP + MTP 把 GLM-5.3 的生成吞吐从 1041 提到 1876 tok/s，HiSparse 和 Mamba 也接上了投机；同时 PD 角色切换、prefill_complete、HiCache 等组合在启动时被明确拒绝。拒绝清单本身就是能力矩阵。
+5. **kernel 倍数到端到端会大幅缩水**。NVFP4 KV 的单步注意力 kernel 快 1.355 倍，整段 decode 只快 4.2%，开 MTP 反而慢 8.2%；Vera Rubin 上 split-KV 局部快 20%，再翻倍路数端到端只多 1.9%。读 PR 时把两类数分开记。
 
 ![42 天、2,693 个提交，落到三条主线上](assets/20-contrib/fig-01.svg)
 
@@ -16,7 +16,7 @@
 
 **📎 与系列其他文档的分工**：这一篇只讲新东西，旧机制默认已经熟悉。HiCache 三层缓存的基本结构见 [SGL-14｜原理｜HiCache：显存、主机内存、远端存储三层 KV 缓存](./14-hicache.md)，PD 分离的传输和 bootstrap 见 [SGL-15｜原理｜PD 分离：prefill 和 decode 拆到两组卡上](./15-pd-disagg.md)，投机解码的接受率和验证成本见 [SGL-13｜原理｜投机解码：EAGLE、MTP、NGRAM 怎么选、怎么调](./13-speculative.md)，NVFP4 与 FP8 KV 的容量账见 [SGL-12｜原理｜量化：FP8、INT4 与 KV 量化怎么选](./12-quantization.md)，CUDA Graph 和 overlap 见 [SGL-09｜原理｜Overlap 调度与 CUDA Graph：把 CPU 开销藏到 GPU 后面](./09-overlap-cudagraph.md)，调度器的准入与抢占见 [SGL-05｜原理｜调度器：waiting、running 与 KV 预算](./05-scheduler.md)，前缀树的分裂和驱逐见 [SGL-08｜原理｜RadixAttention：基数树的匹配、插入、加锁与驱逐](./08-radix-attention.md)，指标与 profiling 见 [SGL-18｜实战｜可观测与 profiling：从指标到 kernel](./18-observability.md)，网关路由与 RL 权重更新见 [SGL-19｜实战｜集群与 RL rollout：路由、权重同步与长尾](./19-cluster-rl.md)，压测方法见 [SGL-03｜上手｜指标与压测：TTFT、TPOT、ITL 与 goodput](./03-bench.md)。这里只讲 42 天里这些机制变了什么，以及变化带来的新约束。
 
-# 第 1 章 · 问题：清单越长，越难判断哪一条对自己有用
+# 第 1 章 问题：清单越长，越难判断哪一条对自己有用
 
 先看规模。窗口内主干新增 2,693 个提交，标题里能识别出 2,685 个不同的 PR 编号，说明绝大多数提交是 squash 合并的单个 PR。工作日 2,006 个，周末 687 个，周末约占四分之一。按邮箱能区分出 496 个作者身份，其中两个是合并和发版的自动化账号，仍能看出这个项目不靠少数维护者撑着。同时维护几十种模型结构、NVIDIA/AMD/Intel/Apple 多个硬件后端、LLM 和 Diffusion 两类负载，评审和 CI 的压力已经和写功能一样大。
 
@@ -53,7 +53,7 @@
 | 同期 vLLM 的提交分布、同类问题的不同解法 | 2.8 同一个 42 天里的 vLLM |
 | 新开关怎么验证、升级要查什么 | 第 4 章、第 6 章 |
 
-# 第 2 章 · 原理：三条主线上的关键合并
+# 第 2 章 原理：三条主线上的关键合并
 
 ## 2.1 统一寻址：一块状态只有一个地址
 
@@ -343,7 +343,7 @@ Rust 前端两边都在做，取舍一致。vLLM 的 Rust 前端拒绝那些会�
 
 两个项目在同一组问题上收敛，分歧落在默认值和失败语义上。SGLang 把能力做进调度器，用启动检查拒绝不安全的组合。vLLM 把能力放进插件和常驻进程，用租期、心跳和重算兜底，同时花了一个多月换执行器。42 天的提交只反映这段时间的投入方向，看不出能力总量，选型仍要回到自己的负载上压测。
 
-# 第 3 章 · 源码：从开关追到判定逻辑
+# 第 3 章 源码：从开关追到判定逻辑
 
 新特性最可靠的说明书是它的启动校验。下面这张表把本篇提到的开关和它们的判定位置对应起来。读的时候重点看两类代码：拒绝清单列出哪些组合不能开，回退分支说明哪些组合能开但没生效。
 
@@ -379,7 +379,7 @@ Rust 前端两边都在做，取舍一致。vLLM 的 Rust 前端拒绝那些会�
 
 读这类代码有一个简单的原则：拒绝是好事，静默回退要警惕。启动时报错，问题当场暴露；静默回退会让服务照常起来，只在显存账、吞吐曲线或输出质量上露出一点痕迹。所以每打开一个新开关，都要在启动日志里找到对应的确认行或告警行。
 
-# 第 4 章 · 实验：把新开关变成可验证的实验
+# 第 4 章 实验：把新开关变成可验证的实验
 
 这一章不追求复现 PR 里的绝对数字，那些数字依赖特定的模型、卡和负载。目标是用自己的模型和流量，验证每个新开关在自己的环境里是否生效、收益多大、代价落在哪。每组实验都只改一个变量。
 
@@ -468,21 +468,21 @@ sglang serve MODEL_PATH --kv-cache-dtype nvfp4 --page-size 64 \
 
 每组记录启动日志里的 max_total_num_tokens、Prefill TTFT、decode 吞吐，再用业务评测集跑一次精度。容量涨了但精度掉了，或者 Prefill 慢到超出 SLO，都要回到 FP8。DeepSeek-V4 一类模型开 Prefill CUDA Graph 时，用 --cuda-graph-prefill-max-context 把上限设到实际部署的上下文长度，对比捕获显存的变化。
 
-# 第 5 章 · 掉过的坑和我们的看法
+# 第 5 章：掉过的坑和我们的看法
 
 ## 5.1 踩过的坑
 
-> 💡 **踩过的坑**：**我们以为开了统一内存就省了草稿显存。**融合草稿 KV 有一长串前提，不满足时只在启动日志打一行告警，服务照常起来。现在先搜 fused draft KV disabled，再对比 max_total_num_tokens。
+> 💡 **踩过的坑**：**我们以为开了统一内存就省了草稿显存**。融合草稿 KV 有一长串前提，不满足时只在启动日志打一行告警，服务照常起来。现在先搜 fused draft KV disabled，再对比 max_total_num_tokens。
 
-> 💡 **踩过的坑**：**按命中率决定开不开 L3。**命中率高只说明前缀被复用，读回是否比重算快取决于前缀长度和存储链路。我们的短前缀业务开 L3 反而更慢。
+> 💡 **踩过的坑**：**按命中率决定开不开 L3**。命中率高只说明前缀被复用，读回是否比重算快取决于前缀长度和存储链路。我们的短前缀业务开 L3 反而更慢。
 
-> 💡 **踩过的坑**：**只看 p95 就把 prefill_complete 推上线。**它的收益是 p95 TTFT 降一半，代价是 p99 ITL 涨九成多。两端还必须设同一个值，只改一端行为不可预期。
+> 💡 **踩过的坑**：**只看 p95 就把 prefill_complete 推上线**。它的收益是 p95 TTFT 降一半，代价是 p99 ITL 涨九成多。两端还必须设同一个值，只改一端行为不可预期。
 
-> 💡 **踩过的坑**：**在忙碌的实例上调了 /pd_role_switch。**实例必须完全空闲，否则返回 400；重建失败时实例会被标为不健康，网关要能把它摘掉。
+> 💡 **踩过的坑**：**在忙碌的实例上调了 /pd_role_switch**。实例必须完全空闲，否则返回 400；重建失败时实例会被标为不健康，网关要能把它摘掉。
 
-> 💡 **踩过的坑**：**把 PR 里的 kernel 倍数当成服务收益。**NVFP4 KV 的注意力 kernel 快 1.355 倍，整段 decode 只快 4.2%，开 MTP 反而慢 8.2%。几组倍数来自不同模型和卡，更不能相乘。
+> 💡 **踩过的坑**：**把 PR 里的 kernel 倍数当成服务收益**。NVFP4 KV 的注意力 kernel 快 1.355 倍，整段 decode 只快 4.2%，开 MTP 反而慢 8.2%。几组倍数来自不同模型和卡，更不能相乘。
 
-> 💡 **踩过的坑**：**给量化模型 refit 时只调了 load_weights。**形状能加载，kernel 读到的布局却是错的。后来用 begin_weight_update 和 end_weight_update 包住整个更新，并确认量化格式支持 refit。
+> 💡 **踩过的坑**：**给量化模型 refit 时只调了 load_weights**。形状能加载，kernel 读到的布局却是错的。后来用 begin_weight_update 和 end_weight_update 包住整个更新，并确认量化格式支持 refit。
 
 ## 5.2 我们的看法
 
@@ -494,7 +494,7 @@ sglang serve MODEL_PATH --kv-cache-dtype nvfp4 --page-size 64 \
 
 接下来一个月，我们会盯三件事：统一内存是否开始跨实例。网关是否把 GPU、主机、L3 的分层信号真正用到选路上。新增的 TPOT、存储等待和 DP 不均衡指标能否反馈到自动调度。如果三条同时推进，SGLang 的竞争对象就不只是别的推理引擎，而是 Agent 负载下的内存、缓存和调度基础设施。
 
-# 第 6 章 · 升级检查和上线核对
+# 第 6 章：升级检查和上线核对
 
 ![从 v0.5.19 升到 v0.5.22，先查这五件事](assets/20-contrib/fig-10.svg)
 

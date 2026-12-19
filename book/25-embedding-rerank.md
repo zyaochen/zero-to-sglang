@@ -8,16 +8,16 @@
 
 > 💻 **代码**：[25-embedding-rerank](../25-embedding-rerank)。sim_pool.py 有 4 个场景：models 列出六个模型的结构、池化方式和两家的起服参数；ledger 算一步的时间；rerank 算一次查询的在线算力；mrl 算截维后的存储，以及两家对 `dimensions` 的校验和声明方式。pool_client.py 是只用标准库的客户端，覆盖 embed、search、rerank 和压测，补上 SGLang 没有的 rerank 压测。16 个单测钉住参数量、起服参数、rerank 的 token 账，并让客户端对着本地假服务端核对两家的响应格式。serve_pool.sh 是真机实验，含 `--prefill-only-disable-kv-cache` 的起法。
 
-# 导读 · 先给结论
+# 导读：先给结论
 
-1. **embedding 请求 prefill 完就结束。**调度器走 `is_generation` 为假的分支，最后一块 prefill 算完后补一个占位 token 0，请求随即结束。`sglang.bench_serving --backend sglang-embedding` 只报端到端延迟和吞吐，不报 TTFT、TPOT、ITL。
-2. **Qwen3-Embedding 必须加 `--is-embedding`，Qwen3-Reranker 必须不加。**Qwen3-Embedding 的 config.json 写的是 Qwen3ForCausalLM，不加就按生成模型起。Qwen3-Reranker 靠生成模式算 yes 和 no 的概率，加了反而报错，还要配 `--chat-template`。bge 系列是 XLM-R 编码器，引擎自动切 embedding 模式。
-3. **只有 Gemma 系会被自动关掉 radix cache 和分块。**bge 系列是双向注意力，文档命令手动加 `--disable-radix-cache --chunked-prefill-size -1`；Qwen3-Embedding 两样都按默认开着，H100 80 GB 上每块 8192 token。
+1. **embedding 请求 prefill 完就结束**。调度器走 `is_generation` 为假的分支，最后一块 prefill 算完后补一个占位 token 0，请求随即结束。`sglang.bench_serving --backend sglang-embedding` 只报端到端延迟和吞吐，不报 TTFT、TPOT、ITL。
+2. **Qwen3-Embedding 必须加 `--is-embedding`，Qwen3-Reranker 必须不加**。Qwen3-Embedding 的 config.json 写的是 Qwen3ForCausalLM，不加就按生成模型起。Qwen3-Reranker 靠生成模式算 yes 和 no 的概率，加了反而报错，还要配 `--chat-template`。bge 系列是 XLM-R 编码器，引擎自动切 embedding 模式。
+3. **只有 Gemma 系会被自动关掉 radix cache 和分块**。bge 系列是双向注意力，文档命令手动加 `--disable-radix-cache --chunked-prefill-size -1`；Qwen3-Embedding 两样都按默认开着，H100 80 GB 上每块 8192 token。
 4. **不写 KV 省的是显存，不是时间。**`--prefill-only-disable-kv-cache` 跳过 paged KV 的物理分配，但调度器的准入账不变。按 Qwen3-Embedding-0.6B 满速估算，KV 写入只占 HBM 带宽的 1.4%。
-5. **精排的在线算力是召回的上千倍。**一次查询带 100 篇 512 token 的候选，bi-encoder 在线 28.3 GFLOP，bge-reranker-v2-m3 要 36,050 GFLOP，差 1274 倍。Qwen3-Reranker 的共享前缀最多能省 7,920 个 token，但要去掉文档命令里的 `--disable-radix-cache`。
-6. **截维要先在 config 里声明。**请求带 `dimensions` 时，模型 config 里没有 `is_matryoshka` 或 `matryoshka_dimensions` 就直接拒绝。Qwen3-Embedding 的 config.json 两个都没有，起服时要加 `--json-model-override-args '{"is_matryoshka": true}'`。这是给引擎的声明，引擎不会验证模型是否真的训练过 MRL。
+5. **精排的在线算力是召回的上千倍**。一次查询带 100 篇 512 token 的候选，bi-encoder 在线 28.3 GFLOP，bge-reranker-v2-m3 要 36,050 GFLOP，差 1274 倍。Qwen3-Reranker 的共享前缀最多能省 7,920 个 token，但要去掉文档命令里的 `--disable-radix-cache`。
+6. **截维要先在 config 里声明**。请求带 `dimensions` 时，模型 config 里没有 `is_matryoshka` 或 `matryoshka_dimensions` 就直接拒绝。Qwen3-Embedding 的 config.json 两个都没有，起服时要加 `--json-model-override-args '{"is_matryoshka": true}'`。这是给引擎的声明，引擎不会验证模型是否真的训练过 MRL。
 
-# 第 1 章 · 请求路径：prefill 完补一个占位 token 就结束
+# 第 1 章 请求路径：prefill 完补一个占位 token 就结束
 
 ![embedding 请求 prefill 完补一个占位 token 就结束](assets/25-embedding-rerank/fig-01.svg)
 
@@ -35,7 +35,7 @@ embedding 模式暴露 `/v1/embeddings`（OpenAI 兼容）和 `/encode`，分类
 
 > 🔁 **回到主线**：embedding 请求在 prefill 之后就结束，调度上没有新东西，生成模型调参里围绕 decode 的那一半旋钮全部失效。真正要操心的是起服时引擎有没有把模型认对，这是下一章的内容。
 
-# 第 2 章 · 起服：引擎替你决定的和要手写的
+# 第 2 章 起服：引擎替你决定的和要手写的
 
 ![只有编码器结构会被自动认成 embedding，其余要手写](assets/25-embedding-rerank/fig-02.svg)
 
@@ -64,7 +64,7 @@ SGLang 没有像 vLLM 那样把 Qwen3-Reranker 改成分类头，而是保留生
 
 > 🔁 **回到主线**：四类模型里，引擎只自动认出了 bge 系列；Qwen3-Embedding 要加 `--is-embedding`，Qwen3-Reranker 要不加并配模板，两处写反都要到第一条请求才报错。模型认对以后，下一个问题是 radix cache 和分块开着还是关着，这由注意力方向决定，但 SGLang 大多不替你决定。
 
-# 第 3 章 · 缓存与分块：只有 Gemma 系会被自动关掉
+# 第 3 章 缓存与分块：只有 Gemma 系会被自动关掉
 
 ![只有 Gemma 系会被自动关掉 radix cache 和分块](assets/25-embedding-rerank/fig-03.svg)
 
@@ -85,7 +85,7 @@ SGLang 没有像 vLLM 那样把 Qwen3-Reranker 改成分类头，而是保留生
 | 60–160 GB | 8192 | A100 80 GB、H100、H200 |
 | 160 GB 及以上 | 16384 | B200 |
 
-和 vLLM 有一处不同：SGLang 不区分 A100 和 H100，80 GB 的卡都是 8192；vLLM 在 A100 上是 2048。关掉分块（`-1`）后，每步只剩 `max_prefill_tokens` 一个上限，bge-m3 一步最多能放 16384 个 token，即 32 条 512 token 的输入。算力受限时，一步放多少条只改变单步时间，不改变每秒条数。
+和 vLLM 有一处不同：SGLang 不区分 A100 和 H100，80 GB 的卡都是 8192；vLLM 在 A100 上是 2048。关掉分块（-1）后，每步只剩 `max_prefill_tokens` 一个上限，bge-m3 一步最多能放 16384 个 token，即 32 条 512 token 的输入。算力受限时，一步放多少条只改变单步时间，不改变每秒条数。
 
 ## 3.3 不写 KV：省显存，不省时间
 
@@ -95,7 +95,7 @@ SGLang 没有像 vLLM 那样把 Qwen3-Reranker 改成分类头，而是保留生
 
 > 🔁 **回到主线**：bge 系列的两个开关要手动关，Qwen3-Embedding 按默认开着，80 GB 卡上每步预算 8192 token；不写 KV 只省显存。开关定了，剩下能算的是这一步要花多少时间、一张卡每秒能处理多少条，这是下一章的账本。
 
-# 第 4 章 · 账本：一步的时间和吞吐上限
+# 第 4 章 账本：一步的时间和吞吐上限
 
 ![同一张 H100，0.6B 每秒 822 条，8B 只有 55 条](assets/25-embedding-rerank/fig-04.svg)
 
@@ -114,7 +114,7 @@ SGLang 没有像 vLLM 那样把 Qwen3-Reranker 改成分类头，而是保留生
 
 > 🔁 **回到主线**：embedding 请求的成本几乎全是 prefill 的算力，可以按 token 数线性地算，两家引擎在这一层没有差别。按这个账去看一个检索系统，钱花在哪一步，就看每次查询在线要过模型多少个 token，这是下一章召回和精排的分工问题。
 
-# 第 5 章 · 召回与精排：SGLang 默认拿不到共享前缀
+# 第 5 章 召回与精排：SGLang 默认拿不到共享前缀
 
 ![精排 100 篇的在线算力是召回的 1274 倍](assets/25-embedding-rerank/fig-05.svg)
 
@@ -139,7 +139,7 @@ SGLang 文档给 Qwen3-Reranker 的命令带 `--disable-radix-cache`，这时一
 
 > 🔁 **回到主线**：在线算力的大头在精排；SGLang 上 Qwen3-Reranker 的共享前缀默认被关掉，最多 13% 的收益要自己验证后才能拿。召回的在线成本可以忽略，它的成本挪到了离线：每篇文档的向量存多少维，直接决定向量库的大小，这是下一章的截维问题。
 
-# 第 6 章 · 截维：dimensions 要先在 config 里声明
+# 第 6 章 截维：dimensions 要先在 config 里声明
 
 ![1000 万个向量截到 256 维，存储从 41 GB 降到 10.2 GB](assets/25-embedding-rerank/fig-06.svg)
 
@@ -155,7 +155,7 @@ Qwen3-Embedding 的模型卡说支持自定义输出维度，但 config.json 里
 
 > 🔁 **回到主线**：截到 256 维能把离线存储降到四分之一，但 SGLang 要先在 config 里声明 Matryoshka 才放行，声明前该不该截由你的评测集决定。到这里，SGLang 侧的起服、开关、账本和截维都有了结论。vLLM 服务同样的模型时取舍不同，下一章逐项对照，避免把一家的参数照抄到另一家。
 
-# 第 7 章 · 对照 vLLM：同一个模型，两套起法
+# 第 7 章 对照 vLLM：同一个模型，两套起法
 
 | 项目 | SGLang（8fabf5e） | vLLM（0d6f92a） |
 |-|-|-|
@@ -172,7 +172,7 @@ Qwen3-Embedding 的模型卡说支持自定义输出维度，但 config.json 里
 
 > 🔁 **回到主线**：两家对同一个模型的认法、缓存开关和截维的声明方式都不同，参数不能互相照抄，但第 4–5 章的算力账两家通用。账本里的数都是估算，最后一章给出在真机上核对它们的命令。
 
-# 第 8 章 · 真机实验
+# 第 8 章：真机实验
 
 先在 CPU 上跑账本和单测，确认第 4–6 章的数能复现：
 

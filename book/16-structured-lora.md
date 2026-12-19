@@ -18,13 +18,13 @@
 >
 > **代码**：[zero-to-sglang/16-structured-lora](../16-structured-lora)。struct_sim.py 实现 mask 字节数和填充耗时、玩具正则语法的逐 token mask 与 rollback、编译线程池排队、思考预算和 think_end 的 KMP 匹配。lora_sim.py 实现 LoRA 池尺寸、准入、换入策略、csgmv 和 triton 的发块。resolve_sim.py 移植相关参数的校验链。只用标准库，行号按主干 8fabf5e 核对。
 
-# 导读 · 结论先行
+# 导读：结论先行
 
-1. **语法约束落在采样前的一张位图上。**每条带语法的请求在每一步都有一行 mask，xgrammar 和 llguidance 用 ceil（V / 32）个 int32 位图，Qwen3 的 15 万词表一行 18,992 字节；采样前把不允许的 token 的 logits 置成负无穷。位图拷到 GPU 很便宜，贵的是 CPU 根据语法状态把它填出来，默认逐行，batch 越大越慢。
-2. **编译只做一次，可第一次很贵。**请求带来的 schema 先查缓存，不命中就提交到编译线程池，请求进 grammar 队列，每轮调度前轮询一次，TP 各 rank 取交集以后才放进 waiting。同一 schema 同时到达的请求各编各的，编译失败或等满一万轮会把一个无效对象写进缓存，之后同 key 的请求立刻失败。
-3. **overlap 能藏住填 mask 的时间，前提是填得比前向快。**有语法时 SGLang 把采样推迟到 mask 就位之后，CPU 在 GPU 前向期间填。JSON 这类简单语法在 bs 256 都藏得住；复杂 CFG 在 bs 128 以上会露出来。投机解码加语法时，verify 之后的那一步要等语法确认，overlap 被关掉。
-4. **LoRA 的显存在启动时一次开好。**池子按 --max-lora-rank × --max-loras-per-batch × target modules 的并集分配，在 KV 池定尺寸之前，多出来的字节直接从 KV 里扣；rank 8 的 adapter 也占最大 rank 那么大的槽。
-5. **槽位满了以后，调度靠跳过和排空。**本批 adapter 数（含 base）不能超过槽位数，放不下的请求被跳过，后面的照样进；热流量一直占满槽时冷 adapter 会一直被跳过，要开 drainer 让一个在跑的 adapter 停收新请求、跑空让槽。算的时候 csgmv 先按 adapter 把 token 排到一起再切段，同一个 adapter 只读一次权重。
+1. **语法约束落在采样前的一张位图上**。每条带语法的请求在每一步都有一行 mask，xgrammar 和 llguidance 用 ceil（V / 32）个 int32 位图，Qwen3 的 150k 词表一行 18,992 字节；采样前把不允许的 token 的 logits 置成负无穷。位图拷到 GPU 很便宜，贵的是 CPU 根据语法状态把它填出来，默认逐行，batch 越大越慢。
+2. **编译只做一次，可第一次很贵**。请求带来的 schema 先查缓存，不命中就提交到编译线程池，请求进 grammar 队列，每轮调度前轮询一次，TP 各 rank 取交集以后才放进 waiting。同一 schema 同时到达的请求各编各的，编译失败或等满一万轮会把一个无效对象写进缓存，之后同 key 的请求立刻失败。
+3. **overlap 能藏住填 mask 的时间，前提是填得比前向快**。有语法时 SGLang 把采样推迟到 mask 就位之后，CPU 在 GPU 前向期间填。JSON 这类简单语法在 bs 256 都藏得住；复杂 CFG 在 bs 128 以上会露出来。投机解码加语法时，verify 之后的那一步要等语法确认，overlap 被关掉。
+4. **LoRA 的显存在启动时一次开好**。池子按 --max-lora-rank × --max-loras-per-batch × target modules 的并集分配，在 KV 池定尺寸之前，多出来的字节直接从 KV 里扣；rank 8 的 adapter 也占最大 rank 那么大的槽。
+5. **槽位满了以后，调度靠跳过和排空**。本批 adapter 数（含 base）不能超过槽位数，放不下的请求被跳过，后面的照样进；热流量一直占满槽时冷 adapter 会一直被跳过，要开 drainer 让一个在跑的 adapter 停收新请求、跑空让槽。算的时候 csgmv 先按 adapter 把 token 排到一起再切段，同一个 adapter 只读一次权重。
 
 ![一条带 json_schema 的请求：编译在线程池里排队，mask 在 GPU 前向期间由 CPU 填](assets/16-structured-lora/fig-01.svg)
 
@@ -34,7 +34,7 @@
 
 **📎 与系列其他文档的分工**：本篇讲挂在调度器边上的两件事：语法约束怎么变成每一步的 token mask，多个 LoRA 怎么共享一份底座。调度器的事件循环和 waiting 队列，见 [SGL-05｜原理｜调度器：waiting、running 与 KV 预算](./05-scheduler.md)，grammar 队列挂在它前面。KV 池怎么定尺寸，见 [SGL-07｜原理｜内存池与页表：req_to_token、token_to_kv 与 page size](./07-memory-pool.md)，LoRA 池在它之前分配。overlap 调度和推迟采样，见 [SGL-09｜原理｜Overlap 调度与 CUDA Graph：把 CPU 开销藏到 GPU 后面](./09-overlap-cudagraph.md)。投机解码的草稿树和 verify，见 [SGL-13｜原理｜投机解码：EAGLE、MTP、NGRAM 怎么选、怎么调](./13-speculative.md)。TP 下各 rank 怎么同步，见 [SGL-11｜原理｜并行：TP、DP Attention、EP 怎么组合](./11-parallelism.md)。
 
-# 第 1 章 · 问题：约束解码和多 LoRA 的代价藏在哪
+# 第 1 章 问题：约束解码和多 LoRA 的代价藏在哪
 
 线上常见的情形：
 
@@ -66,7 +66,7 @@
 | 冷 adapter 加载拖慢整批 | 2.10、4.6 |
 | 启动报错和参数被改写 | 4.6 |
 
-# 第 2 章 · 原理：一张 mask、一个编译队列、一池 adapter 槽位
+# 第 2 章 原理：一张 mask、一个编译队列、一池 adapter 槽位
 
 ## 2.1 约束解码落在哪：每一步一行位图
 
@@ -201,7 +201,7 @@ SGLang 的 grammar_backend 同样自动解析，max_loras_per_batch 默认 8，l
 
 ![默认值差别直接改变多租户行为](assets/16-structured-lora/fig-05.svg)
 
-# 第 3 章 · 源码走读：语法请求和 LoRA 请求的 18 个落脚点
+# 第 3 章 源码走读：语法请求和 LoRA 请求的 18 个落脚点
 
 前 10 个按一条带语法的请求排：取 key、查缓存、编译、排队、TP 同步，然后是每一步的推迟采样、填 mask、草稿树和思考段；后 8 个按一条带 adapter 的请求排：池子分配、加载、准入、排空、换入、分段、异步加载，最后是启动校验。行号都对应主干 8fabf5e。
 
@@ -228,7 +228,7 @@ SGLang 的 grammar_backend 同样自动解析，max_loras_per_batch 默认 8，l
 
 我们读的时候分了两遍。第一遍看结构化输出：1 到 4 是请求拿到语法对象之前的路，重点看 3 号的缓存什么时候写，新 schema 的尖峰都出在这里；5 到 8 是每一步的开销，拿 4.1 和 4.4 节的数对照。第二遍看 LoRA：11、12 决定显存，14 到 16 决定谁进 batch，17 决定算得快不快。监控指标在 [metrics_collector.py:376](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/observability/metrics_collector.py#L376)（grammar 队列长度）、[:895](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/observability/metrics_collector.py#L895)（编译耗时直方图）、[:919](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/observability/metrics_collector.py#L919)（缓存命中和 aborted、timeout 计数），LoRA 槽位的使用率在 :747 一带，第 5 章的排障都靠它们。
 
-# 第 4 章 · 实验：在 CPU 上把约束解码和多 LoRA 算一遍
+# 第 4 章 实验：在 CPU 上把约束解码和多 LoRA 算一遍
 
 配套目录有三个脚本。struct_sim.py 管结构化输出：mask 字节、填 mask 和 decode 的对比、玩具语法和草稿树、编译排队、两种时间线、思考预算。lora_sim.py 管 LoRA：池子尺寸、准入和淘汰、分段、排空、异步加载。resolve_sim.py 管配置。
 
@@ -571,7 +571,7 @@ python3 test_lora_adapter.py
 
 vLLM 那边多两条限制：`--max-lora-rank` 只能取 1、8、16、32、64、128、256、320、512，`modules_to_save` 只接受分类头，检查脚本会一并报出来。把训好的目录换成 4.7 节里的 `/ckpt/a$i`，就能接着做第 5 步和第 6 步。训练和检查在 CPU 上实跑过；GPU 上的加载、输出质量和压测本节没有实测。
 
-# 第 5 章 · 调过的参数和踩过的坑
+# 第 5 章：调过的参数和踩过的坑
 
 ## 5.1 动过的参数
 
@@ -598,31 +598,31 @@ vLLM 那边多两条限制：`--max-lora-rank` 只能取 1、8、16、32、64、
 
 ## 5.2 踩过的坑
 
-> 💡 **踩过的坑**：**我们的客户端每次随机字段顺序。**缓存 key 是 json.dumps 的原样字符串，字段顺序不同就是两个 key，每条请求都要编译一遍。监控上 grammar_schema_count 一直涨、缓存命中不涨。后来在客户端或网关上把 schema 规范化成固定顺序，或者干脆把 schema 定义成常量复用。
+> 💡 **踩过的坑**：**我们的客户端每次随机字段顺序**。缓存 key 是 json.dumps 的原样字符串，字段顺序不同就是两个 key，每条请求都要编译一遍。监控上 grammar_schema_count 一直涨、缓存命中不涨。后来在客户端或网关上把 schema 规范化成固定顺序，或者干脆把 schema 定义成常量复用。
 
-> 💡 **踩过的坑**：**我们的新 schema 没预热就放量了。**主干没有 in-flight 去重，首批同时到达的请求各编各的，排在一个 min（32，cpu + 4）的线程池上，大 schema 能排到十几秒。现在上线前先发一条带这个 schema 的请求，max_new_tokens 设 1，等它返回再放流量。
+> 💡 **踩过的坑**：**我们的新 schema 没预热就放量了**。主干没有 in-flight 去重，首批同时到达的请求各编各的，排在一个 min（32，cpu + 4）的线程池上，大 schema 能排到十几秒。现在上线前先发一条带这个 schema 的请求，max_new_tokens 设 1，等它返回再放流量。
 
-> 💡 **踩过的坑**：**编译超时以后我们重启了服务。**超时的 key 被写成无效对象进了缓存，同一个 schema 之后立刻失败，可调 /flush_cache 就能清掉，不用重启。根子还是 schema 太大，后来拆小或者去掉深层嵌套和大枚举，再预热。
+> 💡 **踩过的坑**：**编译超时以后我们重启了服务**。超时的 key 被写成无效对象进了缓存，同一个 schema 之后立刻失败，可调 /flush_cache 就能清掉，不用重启。根子还是 schema 太大，后来拆小或者去掉深层嵌套和大枚举，再预热。
 
-> 💡 **踩过的坑**：**用 bs 8 的压测结论推大 batch。**填 mask 的时间和 bs 成正比，GPU 一步在小 batch 下几乎不涨。复杂 CFG 在 bs 8 只占一步的 21%，bs 128 就超过 100%，overlap 也藏不住。现在压测压到业务的 batch 上限，而且用真实的 schema。
+> 💡 **踩过的坑**：**用 bs 8 的压测结论推大 batch**。填 mask 的时间和 bs 成正比，GPU 一步在小 batch 下几乎不涨。复杂 CFG 在 bs 8 只占一步的 21%，bs 128 就超过 100%，overlap 也藏不住。现在压测压到业务的 batch 上限，而且用真实的 schema。
 
-> 💡 **踩过的坑**：**以为投机解码和结构化输出的收益能叠加。**投机解码加语法时，decode 且结果队列非空的那一步会关掉 overlap，填 mask 的时间整段露出来，草稿树每个节点还要多填一行。两者一起开以后重新测了加速比，有时关掉投机解码反而更快。
+> 💡 **踩过的坑**：**以为投机解码和结构化输出的收益能叠加**。投机解码加语法时，decode 且结果队列非空的那一步会关掉 overlap，填 mask 的时间整段露出来，草稿树每个节点还要多填一行。两者一起开以后重新测了加速比，有时关掉投机解码反而更快。
 
-> 💡 **踩过的坑**：**我们找过 jump forward 的开关。**主干的调度器已经不调 try_jump_forward，也没有参数能打开。旧文章里「结构化输出比普通生成还快」的结论来自早期版本，现在不按它做容量规划。
+> 💡 **踩过的坑**：**我们找过 jump forward 的开关**。主干的调度器已经不调 try_jump_forward，也没有参数能打开。旧文章里「结构化输出比普通生成还快」的结论来自早期版本，现在不按它做容量规划。
 
-> 💡 **踩过的坑**：**开了 strict thinking 没写 reasoning parser。**think_end 为空，Reasoner 不挂，预算静默不生效，启动日志里也没有报错。现在思考模型的服务把 --reasoning-parser 当成必填项，开服后发一条带 max_thinking_tokens 的请求看思考段有没有被截断。
+> 💡 **踩过的坑**：**开了 strict thinking 没写 reasoning parser**。think_end 为空，Reasoner 不挂，预算静默不生效，启动日志里也没有报错。现在思考模型的服务把 --reasoning-parser 当成必填项，开服后发一条带 max_thinking_tokens 的请求看思考段有没有被截断。
 
-> 💡 **踩过的坑**：**按平均思考长度定预算。**预算到了是硬截断，模型半句话被逼出 think_end，正文从一个没准备好的状态开始。后来在评测集上扫几档预算画正确率曲线，取曲线开始平的那一档。
+> 💡 **踩过的坑**：**按平均思考长度定预算**。预算到了是硬截断，模型半句话被逼出 think_end，正文从一个没准备好的状态开始。后来在评测集上扫几档预算画正确率曲线，取曲线开始平的那一档。
 
-> 💡 **踩过的坑**：**我们让模型直接按 JSON 回答推理题。**格式全对不代表答案对，Speak Freely 和 DOMINO 都给了正确率下降的证据。现在思考模型让思考段自由、只约束正文；非思考模型在 schema 最前面放一个自由文本的推理字段。
+> 💡 **踩过的坑**：**我们让模型直接按 JSON 回答推理题**。格式全对不代表答案对，Speak Freely 和 DOMINO 都给了正确率下降的证据。现在思考模型让思考段自由、只约束正文；非思考模型在 schema 最前面放一个自由文本的推理字段。
 
-> 💡 **踩过的坑**：**把 --max-lora-rank 按「以后可能用到」写大了。**池子按最大 rank 乘槽位数一次开好，rank 8 的 adapter 也占一个 rank 256 的槽。70B TP4 写 rank 256，LoRA 池吃掉八成 KV。后来按现有 adapter 的最大 rank 写，个别大 rank 的单独起实例。
+> 💡 **踩过的坑**：**把 --max-lora-rank 按「以后可能用到」写大了**。池子按最大 rank 乘槽位数一次开好，rank 8 的 adapter 也占一个 rank 256 的槽。70B TP4 写 rank 256，LoRA 池吃掉八成 KV。后来按现有 adapter 的最大 rank 写，个别大 rank 的单独起实例。
 
-> 💡 **踩过的坑**：**我们的 adapter 比槽位多，drain 阈值还是 0。**默认不开 drainer，热流量把槽占满以后冷 adapter 会一直被跳过，监控上看不到报错，只有这个 adapter 的请求一直不出 token。后来设了一个和冷 adapter SLO 相当的阈值，同时接受热 adapter 尾延迟变高。
+> 💡 **踩过的坑**：**我们的 adapter 比槽位多，drain 阈值还是 0**。默认不开 drainer，热流量把槽占满以后冷 adapter 会一直被跳过，监控上看不到报错，只有这个 adapter 的请求一直不出 token。后来设了一个和冷 adapter SLO 相当的阈值，同时接受热 adapter 尾延迟变高。
 
-> 💡 **踩过的坑**：**我们长 prefill 为主的负载用了默认 chunk 16。**默认值下不管 batch 多大 csgmv 都按 16 个 token 切段，长 prompt 的段数是 chunk 128 时的 8 倍。后来 RAG、长文档抽取这类负载把 --max-lora-chunk-size 调到 64 或 128 再压一次。
+> 💡 **踩过的坑**：**我们长 prefill 为主的负载用了默认 chunk 16**。默认值下不管 batch 多大 csgmv 都按 16 个 token 切段，长 prompt 的段数是 chunk 128 时的 8 倍。后来 RAG、长文档抽取这类负载把 --max-lora-chunk-size 调到 64 或 128 再压一次。
 
-> 💡 **踩过的坑**：**我们开异步加载没写 --max-loaded-loras，也试过 pin 到满。**不写上限启动直接失败，CPU 端要 pin 的权重数量必须有上限。pin 到满在第 mlpb 个 pin 时报错，因为 base 和未 pin 的 adapter 至少要留一个槽。现在 pin 只给真正常驻的一两个热 adapter。
+> 💡 **踩过的坑**：**我们开异步加载没写 --max-loaded-loras，也试过 pin 到满**。不写上限启动直接失败，CPU 端要 pin 的权重数量必须有上限。pin 到满在第 mlpb 个 pin 时报错，因为 base 和未 pin 的 adapter 至少要留一个槽。现在 pin 只给真正常驻的一两个热 adapter。
 
 ## 5.3 我们的看法
 
@@ -632,7 +632,7 @@ vLLM 那边多两条限制：`--max-lora-rank` 只能取 1、8、16、32、64、
 
 两条线往后会越来越近。Agent 的工具调用要结构化输出，多租户的定制要 LoRA，同一条请求同时带 schema 和 adapter 已经很常见，这时候两边的代价是叠加的：LoRA 让每步前向变长，反而给填 mask 留出了更多的重叠时间；结构化输出让 batch 拉不大，又让 LoRA 池扣掉的 KV 显得没那么可惜。上线前把两者放在一起压一次，不再分开测完相加。
 
-# 第 6 章 · 上线核对和下一步
+# 第 6 章：上线核对和下一步
 
 > 📌 **上线前逐条核对**
 > - 把业务里最大的 schema 单独测过编译时间，第一次和第二次请求的首 token 时间差有记录，大于 1 秒的已经拆小或预热

@@ -1,14 +1,14 @@
 # SGL-06｜原理｜Chunked prefill：切块大小、mixed chunk 与 TTFT / ITL 的取舍
 
-> 🎯 <p><b>遇到的问题</b>：64 条请求正在流式输出，每 12 ms 吐一个 token。这时进来一条 32k token 的 prompt，H100 上整段 prefill 要 1.5 秒。[SGL-05｜原理｜调度器：waiting、running 与 KV 预算](./05-scheduler.md) 讲过调度器每轮先试 prefill，于是这 1.5 秒里 64 个用户的屏幕全部停住，然后一下子涌出来。</p><p>chunked prefill 想把这一拍切短，可只开切块，停顿并不会变短：续跑块排在所有事情前面，四块背靠背跑完，decode 照样等满 1.5 秒。把停顿压到一块时长的，是默认关闭的 --enable-mixed-chunk。这一篇拆开这条链路：块怎么切，为什么默认背靠背，mixed 怎么让 decode 搭车，块大小又怎么反过来决定 KV 池有多大。</p><p><b>主线</b>：切块只是手段，目的是让长 prompt 不再卡住正在输出的 decode；块多大、能不能和 decode 混批，决定停顿有多长。</p><p><b>读完这一篇</b>：能从 #new-token 和 #pending-token 认出一条请求被切成几块、是不是 mixed，估出 decode 的最长停顿和长请求多付的 TTFT。知道 ITL p99 为什么会骗人，能按 SLO 在三个开关之间做选择，并算出换块大小后 KV 池变多少。</p><p><b>代码</b>：<a href="../06-chunked-prefill">zero-to-sglang/06-chunked-prefill</a>。sim_chunked.py 只用标准库，复刻 PrefillAdder 的块预算、chunked_req 续跑、mixed 拼批、prefill-decode interval 和 memory_hook 的显存预留，单步耗时沿用 SGL-03 的 Roofline 模型。行号按主干 8fabf5e 核对。</p>
+> 🎯 <p>**遇到的问题**：64 条请求正在流式输出，每 12 ms 吐一个 token。这时进来一条 32k token 的 prompt，H100 上整段 prefill 要 1.5 秒。[SGL-05｜原理｜调度器：waiting、running 与 KV 预算](./05-scheduler.md) 讲过调度器每轮先试 prefill，于是这 1.5 秒里 64 个用户的屏幕全部停住，然后一下子涌出来。</p><p>chunked prefill 想把这一拍切短，可只开切块，停顿并不会变短：续跑块排在所有事情前面，四块背靠背跑完，decode 照样等满 1.5 秒。把停顿压到一块时长的，是默认关闭的 --enable-mixed-chunk。这一篇拆开这条链路：块怎么切，为什么默认背靠背，mixed 怎么让 decode 搭车，块大小又怎么反过来决定 KV 池有多大。</p><p>**主线**：切块只是手段，目的是让长 prompt 不再卡住正在输出的 decode；块多大、能不能和 decode 混批，决定停顿有多长。</p><p>**读完这一篇**：能从 #new-token 和 #pending-token 认出一条请求被切成几块、是不是 mixed，估出 decode 的最长停顿和长请求多付的 TTFT。知道 ITL p99 为什么会骗人，能按 SLO 在三个开关之间做选择，并算出换块大小后 KV 池变多少。</p><p>**代码**：<a href="../06-chunked-prefill">zero-to-sglang/06-chunked-prefill</a>。sim_chunked.py 只用标准库，复刻 PrefillAdder 的块预算、chunked_req 续跑、mixed 拼批、prefill-decode interval 和 memory_hook 的显存预留，单步耗时沿用 SGL-03 的 Roofline 模型。行号按主干 8fabf5e 核对。</p>
 
-# 导读 · 结论先行
+# 导读：结论先行
 
-1. **只开切块，decode 照样停整段。**chunked_req 续跑排在所有新请求之前，而且绕过「队列空 / 批已满」的提前返回，所以块与块之间没有 decode。32k prompt 切 4 块还是 16 块，64 路 decode 的最长停顿都约 1.5 秒。切块默认只做两件事：限住单批激活显存，让别的短请求能挤进块的余量。
-2. **开 mixed，停顿上限缩到一块。**is_mixed_chunk 为真时，在跑的每条请求作为长度 1 的 extend 行拼进 prefill 批，每块顺带让所有人出一个 token。代价是块预算先扣掉 decode 行数，长请求多切一块；块越小，权重被重读的次数越多，TTFT 越贵。
-3. **最后一块最慢。**第 k 块的注意力要读前 k−1 块的 KV，8192 的四块依次约 264、336、407、479 ms。ITL max 由最后一块决定，prompt 越长越明显。
-4. **p99 会骗人。**一条长 prompt 只制造几次停顿，落不进前 1%。mixed 8192 的 ITL p99 比 mixed 2048 好看得多，最长停顿却是它的 4 倍。判断块大小看 ITL max 和停顿占比。
-5. **块大小决定 KV 池。**启动时激活预留按 1.5 × max(chunk, 2048) MB 算。H100 上从 8192 调到 16384，KV 少 24%。L40S 上调到 16384 少 81%。RTX 4090 用 8192 直接起不来。按显存分档的默认值就是这么来的。
+1. **只开切块，decode 照样停整段**。chunked_req 续跑排在所有新请求之前，而且绕过「队列空 / 批已满」的提前返回，所以块与块之间没有 decode。32k prompt 切 4 块还是 16 块，64 路 decode 的最长停顿都约 1.5 秒。切块默认只做两件事：限住单批激活显存，让别的短请求能挤进块的余量。
+2. **开 mixed，停顿上限缩到一块**。is_mixed_chunk 为真时，在跑的每条请求作为长度 1 的 extend 行拼进 prefill 批，每块顺带让所有人出一个 token。代价是块预算先扣掉 decode 行数，长请求多切一块；块越小，权重被重读的次数越多，TTFT 越贵。
+3. **最后一块最慢**。第 k 块的注意力要读前 k−1 块的 KV，8192 的四块依次约 264、336、407、479 ms。ITL max 由最后一块决定，prompt 越长越明显。
+4. **p99 会骗人**。一条长 prompt 只制造几次停顿，落不进前 1%。mixed 8192 的 ITL p99 比 mixed 2048 好看得多，最长停顿却是它的 4 倍。判断块大小看 ITL max 和停顿占比。
+5. **块大小决定 KV 池**。启动时激活预留按 1.5 × max(chunk, 2048) MB 算。H100 上从 8192 调到 16384，KV 少 24%。L40S 上调到 16384 少 81%。RTX 4090 用 8192 直接起不来。按显存分档的默认值就是这么来的。
 
 ![只开 chunk，decode 照样停整段；打开 mixed，停顿才缩到一块](assets/06-chunked-prefill/fig-01.svg)
 
@@ -16,7 +16,7 @@
 
 **📎 与系列其他文档的分工**：调度循环、PrefillAdder 的 KV 准入和 chunked 续跑不被饿死的原因，见 [SGL-05｜原理｜调度器：waiting、running 与 KV 预算](./05-scheduler.md)。切出来的块写进哪些 KV 槽、req_to_token 怎么记，留给 [SGL-07｜原理｜内存池与页表：req_to_token、token_to_kv 与 page size](./07-memory-pool.md)。续跑块怎么借 radix 树接上前一块的 KV，留给 [SGL-08｜原理｜RadixAttention：基数树的匹配、插入、加锁与驱逐](./08-radix-attention.md)。overlap 调度下 mixed 的时序、prefill CUDA Graph 怎么按块大小抓，留给 [SGL-09｜原理｜Overlap 调度与 CUDA Graph：把 CPU 开销藏到 GPU 后面](./09-overlap-cudagraph.md)。把 prefill 整个搬到另一组机器上，留给 [SGL-15｜原理｜PD 分离：prefill 和 decode 拆到两组卡上](./15-pd-disagg.md)。这些开关在一份完整的调参顺序里排第几，留给 [SGL-17｜实战｜参数调优手册：从日志倒推配置](./17-tuning.md)。
 
-# 第 1 章 · 问题：长 prompt 一来，所有人的流都卡一下
+# 第 1 章 问题：长 prompt 一来，所有人的流都卡一下
 
 我们在线上碰到长上下文负载时，遇到的问题都和 prefill 的那一拍有关：
 
@@ -38,7 +38,7 @@
 | 块大小怎么改变 KV 池和分档默认值 | 2.6 |
 | mini-sglang 和课程里的简化版差在哪 | 2.7 |
 
-# 第 2 章 · 原理：一拍有多长，谁来分这一拍
+# 第 2 章 原理：一拍有多长，谁来分这一拍
 
 ## 2.1 一次 prefill 能卡住所有 decode
 
@@ -56,9 +56,9 @@ Sarathi-Serve 把它做成在线服务的调度器，核心是 stall-free batchi
 
 论文里有三处对选块大小直接有用：
 
-- **块大小就是 TBT 的上限。**他们按 SLO 选预算：P99 TBT 0.5 秒的宽松档用 2048，0.1 秒的严格档用 512。块越小，每块重读一遍权重的开销越显眼，512 时最多约 25% 的额外 prefill 时间，2048 时可以忽略。
-- **块大小要对齐 tile。**GEMM 按 tile 切矩阵，块长 257 比 256 最多慢 32%，多出来的一个 token 让最后一列 tile 几乎空跑。SGLang 要求 chunk 能被 page_size 整除，实践中再取 2 的幂，基本躲开这个坑。
-- **两样都要。**Yi-34B、预算 1024 的消融里，openchat 负载只做 hybrid batch 的 TTFT / TBT 是 0.53 / 0.68 秒，只做切块是 1.04 / 0.17 秒，两者都开是 0.76 / 0.14 秒；arxiv 摘要负载对应是 3.78 / 1.38、5.38 / 0.20、3.90 / 0.17 秒。只切不搭车，TTFT 变差，TBT 收益也打折扣。
+- **块大小就是 TBT 的上限**。他们按 SLO 选预算：P99 TBT 0.5 秒的宽松档用 2048，0.1 秒的严格档用 512。块越小，每块重读一遍权重的开销越显眼，512 时最多约 25% 的额外 prefill 时间，2048 时可以忽略。
+- **块大小要对齐 tile**。GEMM 按 tile 切矩阵，块长 257 比 256 最多慢 32%，多出来的一个 token 让最后一列 tile 几乎空跑。SGLang 要求 chunk 能被 page_size 整除，实践中再取 2 的幂，基本躲开这个坑。
+- **两样都要**。Yi-34B、预算 1024 的消融里，openchat 负载只做 hybrid batch 的 TTFT / TBT 是 0.53 / 0.68 秒，只做切块是 1.04 / 0.17 秒，两者都开是 0.76 / 0.14 秒；arxiv 摘要负载对应是 3.78 / 1.38、5.38 / 0.20、3.90 / 0.17 秒。只切不搭车，TTFT 变差，TBT 收益也打折扣。
 
 DeepSpeed-FastGen 的 Dynamic SplitFuse 是同一个思路的另一种写法：每一步固定一个前向 token 数，长 prompt 拆开分到多步，短 prompt 和其他请求的 decode 凑满这个数。论文报告相对 vLLM 有效吞吐高 2.3 倍，平均延迟低一半，token 级尾延迟低 3.7 倍[[4]](https://arxiv.org/abs/2401.08671)。两篇的共同结论是：降 ITL 靠的是固定每步的 token 预算，让每一步的耗时可预测，切块只是实现手段。
 
@@ -165,7 +165,7 @@ SGLang 默认把 prefill 和 decode 分成两种 batch 交替跑，enable_mixed_
 
 ![默认形态相反：vLLM 混批，SGLang 分批](assets/06-chunked-prefill/fig-04.svg)
 
-# 第 3 章 · 源码走读：一条长 prompt 被切开的 16 个落脚点
+# 第 3 章 源码走读：一条长 prompt 被切开的 16 个落脚点
 
 按一条 32k 请求从启动配置到最后一块出 token 的顺序排列。
 
@@ -188,7 +188,7 @@ SGLang 默认把 prefill 和 decode 分成两种 batch 交替跑，enable_mixed_
 | 15 | [batch_result_processor.py:427](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler_components/batch_result_processor.py#L427) | 中间块不采样、不推流，只减 inflight_middle_chunks |
 | 16 | [metrics_reporter.py:754](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler_components/metrics_reporter.py#L754) | Prefill batch 日志；#pending-token 含 chunked_req 剩余部分（load_inquirer.py:62） |
 
-# 第 4 章 · 实验：在 CPU 上看块怎么切、停顿怎么变
+# 第 4 章 实验：在 CPU 上看块怎么切、停顿怎么变
 
 所有实验用同一个模型和卡：Qwen3-8B、H100 SXM、单卡。时间来自 Roofline 下限加利用率模型，只用来排序和对比，不代表真实性能。
 
@@ -321,7 +321,7 @@ python3 sim_chunked.py --scenario trace --chunked-prefill-size 8192 --enable-mix
 
 > 💡 **实验记录**：六个实验各跑了一遍，又试了三个改动：trace 场景把 --chunked-prefill-size 降到 2048 并加 --enable-mixed-chunk，数了长请求被切成几块、decode 间隔最高涨到多少。interval 场景加 --prefill-decode-interval-min-bs 128，确认在并发 64 时 interval 被整体清零。memory 场景换 --model qwen3-0.6b --gpus rtx4090，看小模型在 4090 上 8192 档能不能起来。命令和期望输出见 [README.md](../06-chunked-prefill/README.md)，实现见 [sim_chunked.py](../06-chunked-prefill/sim_chunked.py)，文件头注释列了每个函数对应的源码行。
 
-# 第 5 章 · 调过的参数和踩过的坑
+# 第 5 章：调过的参数和踩过的坑
 
 ## 5.1 动过的参数
 
@@ -359,7 +359,7 @@ chunked prefill 在 SGLang 里被拆成了两件事：切块管显存，mixed �
 
 更长远看，长 prompt 对 decode 的干扰在单机调度里只能缓解。prefill 和 decode 抢的是同一块 GPU 的同一段时间，块切得再细，也只是把一次长停顿摊成多次短停顿，外加重读权重的开销。上下文继续变长、SLO 继续变严，PD 分离把两者拆到不同机器上是更彻底的路，留给 [SGL-15｜原理｜PD 分离：prefill 和 decode 拆到两组卡上](./15-pd-disagg.md)。
 
-# 第 6 章 · 上线核对和下一步
+# 第 6 章：上线核对和下一步
 
 > 📌 **上线前逐条核对**
 > - 确认过默认模式下续跑块背靠背，切块本身不降 ITL max

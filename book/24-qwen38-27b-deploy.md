@@ -12,13 +12,13 @@
 >
 > **代码**：配套实验在 `zero-to-sglang/24-qwen-hybrid-deploy`。`plan.py` 面向 Qwen3.8-27B 与 Qwen3.5-35B-A3B 两个混合 GDN 模型，输出 TP 头整除与安全集、GDN 状态槽加全注意力 KV 的双账容量、以及 MoE 的 EP 专家分配；`test_plan.py` 是 17 个单测，结构数字锚定两份 config.json，并专门校验权重体积缺失时拒绝臆造容量。plan.py 和 test_plan.py 只用标准库，不依赖 GPU、torch 或 sglang 本体，离线就能跑。本目录不含 smoke.py 和 bench.sh：两模型的在线冒烟与压测要对着真实 GPU 服务，属待实机项，不得在离线配套里伪造通过记录。
 
-# 导读 · 结论先行
+# 导读：结论先行
 
-1. **先认两本账，再谈调参。**48 层 GDN 没有 KV，每条请求占 S + D 个状态槽，一个 fp32 槽 153.9 MB，折合约 4698 个 FP8 KV token；16 层全注意力每 token 只有 32 KiB KV。并发上限先由状态槽决定，32 GB 卡上尤其明显[[3]](https://lmsysorg.mintlify.app/cookbook/autoregressive/Qwen/Qwen3.8-27B)。
-2. **配比有公式，别用默认 0.9。**平衡值 r =（S + D）× 状态字节 ÷（L × 每 token KV 字节），L 是平均请求总长度。L 取 9216 时，不开投机 2.55、内置 MTP 4.59、外挂草稿 6.63。H200 FP8 开 MTP，默认配比约 33 并发，平衡值约 57（估算）。
-3. **按卡选 checkpoint：先看有没有 FP4 张量核。**Blackwell（SM100/120）主推 NVFP4，运行时权重约 16.5 GB；Hopper 走 FP8，NVFP4 会退回 Marlin W4A16；Ampere/Ada 里 40 GiB 以上的卡（A100 80G、L40S 48G）仍走 FP8（Ada 的 FP8 是 Triton 内核），只有 24 GB 卡放不下 FP8 权重才回落 GPTQ-Int4。5090 只能 NVFP4，FP8 权重磁盘 30.87 GB（Cookbook 按权重张量记约 28.5 GB），32GB 卡上 batch 超过 2 就跑不动。
-4. **5090 的 fraction 是一格一格测出来的，不要拍脑袋。**Cookbook 在 v0.5.19 上逐格钉死：无投机 0.90，EAGLE bf16 0.93、fp32 0.94，DFlash2 0.91 加 chunk 1024。DFlash2 bf16 状态是这张卡上最好的单流档，中位 TPOT 4.92 ms，接受长度 4.29。
-5. **视觉和工具默认在线。**模型按 Qwen3-VL 路径加载，27 层 DeepStack ViT 默认启用，纯文本加 --language-model-only 跳过。工具 parser 是 qwen3_coder，不是 qwen25 也不是 hermes；思考内容用 qwen3 reasoning parser 分流。
+1. **先认两本账，再谈调参**。48 层 GDN 没有 KV，每条请求占 S + D 个状态槽，一个 fp32 槽 153.9 MB，折合约 4698 个 FP8 KV token；16 层全注意力每 token 只有 32 KiB KV。并发上限先由状态槽决定，32 GB 卡上尤其明显[[3]](https://lmsysorg.mintlify.app/cookbook/autoregressive/Qwen/Qwen3.8-27B)。
+2. **配比有公式，别用默认 0.9**。平衡值 r =（S + D）× 状态字节 ÷（L × 每 token KV 字节），L 是平均请求总长度。L 取 9216 时，不开投机 2.55、内置 MTP 4.59、外挂草稿 6.63。H200 FP8 开 MTP，默认配比约 33 并发，平衡值约 57（估算）。
+3. **按卡选 checkpoint：先看有没有 FP4 张量核**。Blackwell（SM100/120）主推 NVFP4，运行时权重约 16.5 GB；Hopper 走 FP8，NVFP4 会退回 Marlin W4A16；Ampere/Ada 里 40 GiB 以上的卡（A100 80G、L40S 48G）仍走 FP8（Ada 的 FP8 是 Triton 内核），只有 24 GB 卡放不下 FP8 权重才回落 GPTQ-Int4。5090 只能 NVFP4，FP8 权重磁盘 30.87 GB（Cookbook 按权重张量记约 28.5 GB），32GB 卡上 batch 超过 2 就跑不动。
+4. **5090 的 fraction 是一格一格测出来的，不要拍脑袋**。Cookbook 在 v0.5.19 上逐格钉死：无投机 0.90，EAGLE bf16 0.93、fp32 0.94，DFlash2 0.91 加 chunk 1024。DFlash2 bf16 状态是这张卡上最好的单流档，中位 TPOT 4.92 ms，接受长度 4.29。
+5. **视觉和工具默认在线**。模型按 Qwen3-VL 路径加载，27 层 DeepStack ViT 默认启用，纯文本加 --language-model-only 跳过。工具 parser 是 qwen3_coder，不是 qwen25 也不是 hermes；思考内容用 qwen3 reasoning parser 分流。
 
 ![64 层里只有 16 层有 KV，48 层只有每请求一份状态](assets/24-qwen38-27b-deploy/fig-01.svg)
 
@@ -26,7 +26,7 @@
 
 **📎 与系列其他文档的分工**：稠密模型单卡部署的通用算法见 [SGL-23｜实战｜Qwen3-32B：单卡到两卡的 SGLang 部署，以及迁到 Qwen3.8-27B](./23-qwen32b-deploy.md)，那一篇管 KV 一本账，这一篇管状态槽加 KV 两本账。显存和带宽的基础算法见 [SGL-02｜上手｜推理账本：显存、KV 与 Roofline](./02-ledger.md)，FP8 与 FP4 的格式见 [SGL-12｜原理｜量化：FP8、INT4 与 KV 量化怎么选](./12-quantization.md)，EAGLE、DSpark 一类投机解码的原理见 [SGL-13｜原理｜投机解码：EAGLE、MTP、NGRAM 怎么选、怎么调](./13-speculative.md)，HiCache 的设计见 [SGL-14｜原理｜HiCache：显存、主机内存、远端存储三层 KV 缓存](./14-hicache.md)，通用参数调优见 [SGL-17｜实战｜参数调优手册：从日志倒推配置](./17-tuning.md)。本篇只讲这个模型的落地：卡怎么分、池怎么算、命令怎么写、日志怎么核。
 
-# 第 1 章 · 部署前先回答的问题
+# 第 1 章：部署前先回答的问题
 
 把社区里和 Cookbook 202 格实测中反复出现的问题列在前面，每一类在本篇都有对应的小节。
 
@@ -44,7 +44,7 @@
 | 开了 HiCache 报非法显存访问，或主机池多占一倍 | 混合模型的两个已知问题，issue 被机器人按无活动关闭，修复 PR 至今未合并 | 8.1 |
 | max_running_requests 和目标并发对不上 | 状态池 pin 只乘 S 不乘 D，配比或 --max-mamba-cache-size 要重算 | 3.4、7.2 |
 
-# 第 2 章 · 结构：64 层和两本账
+# 第 2 章 结构：64 层和两本账
 
 ## 2.1 模型结构
 
@@ -83,7 +83,7 @@ TP 切头有约束：全注意力层断言 total_num_heads % attn_tp == 0（[qwe
 | 一个槽折合 KV token | 4698 | 2394 |
 | 默认每请求槽数 S | 5（extra_buffer） | 5 |
 
-# 第 3 章 · 两个池怎么分：配比、S、D 和 pin
+# 第 3 章 两个池怎么分：配比、S、D 和 pin
 
 ## 3.1 权重之外的显存怎么切
 
@@ -146,7 +146,7 @@ config.json 声明 mamba_ssm_dtype 为 float32，这是默认值。bf16 把一�
 
 extra_buffer（默认）用 5 个槽换重叠调度和分支点缓存，需要 FLA 内核，只支持 NVIDIA，且 --page-size 要满足和 FLA_CHUNK_SIZE（64）的整除关系，配方统一用 64。extra_buffer_lazy 把每请求代价降到 4 槽，没有精度损失。32 GB 小卡上状态池远早于 KV 见底，Cookbook 明确建议优先降 S：lazy 不够就 --disable-radix-cache 拿到 S = 1，前缀复用可以以后再说。V1 的 no_buffer（S = 3）是 AMD 上的唯一选择，第 8 章给 AMD 的环境变量组合。
 
-# 第 4 章 · 按卡选 checkpoint 和启动命令
+# 第 4 章：按卡选 checkpoint 和启动命令
 
 ## 4.1 五种 checkpoint
 
@@ -241,7 +241,7 @@ plan.py 各卡跑一遍的容量参考（**估算**，默认不开投机、fp32�
 | H200，开 MTP | FP8 | 约 89.9 GiB | 约 33 | 约 57（4.59） |
 | H200，开 DSpark | FP8 | 约 86.5 GiB | 约 21 | 约 40（6.63） |
 
-# 第 5 章 · 投机解码：MTP、DSpark、DFlash2
+# 第 5 章 投机解码：MTP、DSpark、DFlash2
 
 ## 5.1 三种方案的账
 
@@ -278,7 +278,7 @@ DFlash2 已通过 PR #35629 适配昇腾 NPU：选择器验证在 NPU 上退回 
 
 PR 里的对照配置是 A3 系列、BF16 目标权重、--tp-size 2、--attention-backend ascend、--mamba-ssm-dtype bfloat16、extra_buffer，基线和 DFlash2 都关 RadixCache 排除前缀命中；评测用零样本 GSM8K、贪心、128 题、并发扫 1 到 16，和 Cookbook 的 202 格协议不同，数字不要直接横比[[12]](https://github.com/sgl-project/sglang/pull/35629)。
 
-# 第 6 章 · 视觉、解析器和 Agent 接入
+# 第 6 章：视觉、解析器和 Agent 接入
 
 ## 6.1 视觉塔默认在线
 
@@ -304,7 +304,7 @@ Claude Code 走 ANTHROPIC_BASE_URL=http://host:30000（不带 /v1，客户端自
 
 还有一个不生成文本的端点 /v1/decisions：给一段输入和若干选择题或判断题，直接返回每个选项的概率（choice 带 probabilities，yes_no 带 yes/no 概率），服务端自动关思考，同一进程照常服务聊天流量，不需要启动开关。分类、路由、工单分派这一类结构化判断用它省掉解析自由文本，也省思考 token。v0.5.22 发行版之前要装 nightly 才有这个端点[[13]](https://docs.sglang.io/docs/supported-models/decision_models)。
 
-# 第 7 章 · 起服务、看日志、压测
+# 第 7 章：起服务、看日志、压测
 
 ## 7.1 用 plan.py 离线核账
 
@@ -352,7 +352,7 @@ python3 smoke.py --url http://127.0.0.1:30000
 
 判断口径：接受长度开了投机却恒为 1.0，先看启动日志草稿是否加载；混合 GDN 模型 decode 会被大 prefill chunk 卡住，混合负载下 ITL 周期性抬高先查 chunk，消费级卡压到 1024/2048。跨配置比较时沿用 [SGL-23｜实战｜Qwen3-32B：单卡到两卡的 SGLang 部署，以及迁到 Qwen3.8-27B](./23-qwen32b-deploy.md) 的规矩：同一台机器、同一份数据、每轮计时前清缓存，不然 radix 命中让后测的档位占便宜。
 
-# 第 8 章 · HiCache、AMD 和其他引擎
+# 第 8 章：HiCache、AMD 和其他引擎
 
 ## 8.1 HiCache 在混合模型上的两个未修问题
 
@@ -380,23 +380,23 @@ vLLM 0.17.0 起有这个模型的官方配方，思路相近、参数不同。BF
 
 还有一个两边共有的 CUDA Graph 坑：混合模型的 FULL 解码图档位需要封顶，vLLM 通过 PR #34571 合并了上限逻辑，症状是抓图阶段显存暴涨或非法访问；SGLang 对应的旋钮是 --cuda-graph-max-bs-decode，小卡和大 TP 上撞上就把档位显式列小（例如 1 2 4 8）[[21]](https://github.com/vllm-project/vllm/pull/34571)。
 
-# 第 9 章 · 踩坑和我们的看法
+# 第 9 章：踩坑和我们的看法
 
 ## 9.1 踩坑记录
 
-> 💡 **踩过的坑**：**KV 池一百多万 token，并发卡在三十几，日志没有任何报错。**默认 ratio 0.9 给状态池分少了，状态槽先用完。按 3.2 节公式用平均请求长度算平衡值，或直接 --max-mamba-cache-size 钉死，起服务后看 max_running_requests 核对。
+> 💡 **踩过的坑**：**KV 池一百多万 token，并发卡在三十几，日志没有任何报错**。默认 ratio 0.9 给状态池分少了，状态槽先用完。按 3.2 节公式用平均请求长度算平衡值，或直接 --max-mamba-cache-size 钉死，起服务后看 max_running_requests 核对。
 
-> 💡 **踩过的坑**：**5090 上照搬 H200 的 fraction 0.85，启动就 OOM；自己调到 0.92，跑起来又在长 prefill 时被杀。**这张卡每一格都实测过：DFlash2 是 0.91 加 chunk 1024，fraction 放得下池不代表放得下 chunk 激活。pin 直接抄 4.4 节 Cookbook 的实测格，plan.py 不产出 fraction pin，别手估也别指望脚本代填。
+> 💡 **踩过的坑**：**5090 上照搬 H200 的 fraction 0.85，启动就 OOM；自己调到 0.92，跑起来又在长 prefill 时被杀**。这张卡每一格都实测过：DFlash2 是 0.91 加 chunk 1024，fraction 放得下池不代表放得下 chunk 激活。pin 直接抄 4.4 节 Cookbook 的实测格，plan.py 不产出 fraction pin，别手估也别指望脚本代填。
 
-> 💡 **踩过的坑**：**DGX Spark 上 fraction 0.85，服务偶发消失，没有 traceback。**是 earlyoom 按统一内存余量杀的进程，exit code -15，journalctl 能查到。钉 0.80，重启判断看 /proc/meminfo 的 MemAvailable，不看 nvidia-smi。
+> 💡 **踩过的坑**：**DGX Spark 上 fraction 0.85，服务偶发消失，没有 traceback**。是 earlyoom 按统一内存余量杀的进程，exit code -15，journalctl 能查到。钉 0.80，重启判断看 /proc/meminfo 的 MemAvailable，不看 nvidia-smi。
 
-> 💡 **踩过的坑**：**选了 nvidia 的 NVFP4 导出，KV 占用比 RadixArk 版多一倍。**nvidia 版没有 kv_cache_scheme，auto 回 BF16 KV。不管哪份导出，一律显式 --kv-cache-dtype fp8_e4m3。
+> 💡 **踩过的坑**：**选了 nvidia 的 NVFP4 导出，KV 占用比 RadixArk 版多一倍**。nvidia 版没有 kv_cache_scheme，auto 回 BF16 KV。不管哪份导出，一律显式 --kv-cache-dtype fp8_e4m3。
 
-> 💡 **踩过的坑**：**工具调用时有时无，排查半天以为模型不会调工具。**parser 写成了 hermes 或 qwen25。qwen3_coder 解的是嵌套的 function 标签，选错静默返回空 tool_calls。用 23 章的 smoke.py 跑工具调用那一项，过不了就是这个原因（待实机）。
+> 💡 **踩过的坑**：**工具调用时有时无，排查半天以为模型不会调工具**。parser 写成了 hermes 或 qwen25。qwen3_coder 解的是嵌套的 function 标签，选错静默返回空 tool_calls。用 23 章的 smoke.py 跑工具调用那一项，过不了就是这个原因（待实机）。
 
-> 💡 **踩过的坑**：**DSpark 命令里手写了 --speculative-num-draft-tokens 7，配比和实际行为对不上。**DSpark 的窗口是 block_size 加 1 且从草稿卡自动读，不该写这个参数；改 gamma 必须同步改 D 和 ratio。
+> 💡 **踩过的坑**：**DSpark 命令里手写了 --speculative-num-draft-tokens 7，配比和实际行为对不上**。DSpark 的窗口是 block_size 加 1 且从草稿卡自动读，不该写这个参数；改 gamma 必须同步改 D 和 ratio。
 
-> 💡 **踩过的坑**：**状态一律切 bf16 省显存，上线后数学题分数掉了。**bf16 是精度门，先过业务题集；而且速度上 fp32 在 NVFP4 加 EAGLE 时反而更快，两种都测再选。
+> 💡 **踩过的坑**：**状态一律切 bf16 省显存，上线后数学题分数掉了**。bf16 是精度门，先过业务题集；而且速度上 fp32 在 NVFP4 加 EAGLE 时反而更快，两种都测再选。
 
 > 💡 **踩过的坑**：**同架构的 Qwen3.5-27B 上开 HiCache 跑一段时间非法显存访问，或主机内存被 Mamba 池吃掉十几 GB。**#30055 和 #29034 两个问题都还没修，机器人关单不等于修好；3.8 与 3.5 共用同一模型类，同样要防。要上就避开 --hicache-size、自己压测，固定长度吞吐服务不开。
 
@@ -408,7 +408,7 @@ vLLM 0.17.0 起有这个模型的官方配方，思路相近、参数不同。BF
 
 值得警惕的反而是那些被机器人关掉的 issue。开源仓库里「无活动关闭」只代表没有人跟进，不代表问题消失；HiCache 的两个例子说明，在新架构上组合冷门特性时，issue 状态和修复 PR 是否合并必须自己查一遍，不能默认主干已经能用。
 
-# 第 10 章 · 上线前核对
+# 第 10 章：上线前核对
 
 > 📌 **上线前逐条核对**
 > - 按 config.json 的几何算过两本账：状态槽 153.9/78.4 MB，KV 32/64 KiB，一个槽折合 4698/2394 token

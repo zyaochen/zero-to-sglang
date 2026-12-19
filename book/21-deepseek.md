@@ -1,14 +1,14 @@
 # SGL-21｜前沿｜DeepSeek 开源如何改写 SGLang：从 kernel 到 DeepInfer
 
-> 🎯 <p><b>遇到的问题</b>：从 2024 年 5 月 DeepSeek-V2 发布 MLA，到 2026 年 10 月 DeepSeek 开源 DeepInfer，SGLang 的好几次大改动都能追到 DeepSeek 的某一次发布。</p><p>MLA 逼出了权重吸收和新的注意力后端，V3 的 MoE 规模逼出了 DP 注意力和大规模 EP，开源周的 FlashMLA、DeepEP、DeepGEMM 变成了可选后端，V4 的混合稀疏注意力又逼着缓存系统重写<a href="https://arxiv.org/abs/2405.04434">[1]</a><a href="https://arxiv.org/abs/2412.19437">[2]</a><a href="https://github.com/deepseek-ai/open-infra-index">[3]</a><a href="https://www.lmsys.org/blog/2026-04-25-deepseek-v4/">[4]</a>。DeepInfer 出来以后，问题换成了另一个：同一套 kernel 之上，SGLang 还多做了什么。</p><p><b>主线</b>：DeepSeek 先用模型结构逼 SGLang 改引擎，再开源 kernel 让它接进来，最后自己发了一个引擎；SGLang 从推荐引擎变成引擎加服务系统，比的是谁能把同一套 kernel 放进更完整的线上系统。</p><p><b>读完这一篇</b>：能说清 DeepSeek 每个开源组件在 SGLang 里落到哪个开关，关掉以后回到什么实现。能从 V4、V4.1 的 Day 0 博客里认出哪些改动进了缓存系统，哪些只对这一个模型有效。拿到 DeepInfer 和 SGLang 的对比数字，知道先对齐哪几项测法再下结论。</p><p><b>代码</b>：这一篇不另写模拟器，实验只用 sglang.benchmark.serving 和启动日志，压测方法沿用 [SGL-03｜上手｜指标与压测：TTFT、TPOT、ITL 与 goodput](./03-bench.md)。源码链接指向主干 8fabf5e，例如 MLA 注意力在 <a href="https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/models/deepseek_v2.py#L2013">deepseek_v2.py:2013</a>，DeepEP 分发在 <a href="https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/moe/token_dispatcher/deepep.py#L983">deepep.py:983</a>，有界重放的开关在 <a href="https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/exec_.py#L168">exec_.py:168</a>，Engram 的配置在 <a href="https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/engram_config.py#L41">engram_config.py:41</a>。数字来自 DeepSeek 官方仓库、LMSYS 博客和 DeepInfer README，大多是项目方自测。</p>
+> 🎯 <p>**遇到的问题**：从 2024 年 5 月 DeepSeek-V2 发布 MLA，到 2026 年 10 月 DeepSeek 开源 DeepInfer，SGLang 的好几次大改动都能追到 DeepSeek 的某一次发布。</p><p>MLA 逼出了权重吸收和新的注意力后端，V3 的 MoE 规模逼出了 DP 注意力和大规模 EP，开源周的 FlashMLA、DeepEP、DeepGEMM 变成了可选后端，V4 的混合稀疏注意力又逼着缓存系统重写<a href="https://arxiv.org/abs/2405.04434">[1]</a><a href="https://arxiv.org/abs/2412.19437">[2]</a><a href="https://github.com/deepseek-ai/open-infra-index">[3]</a><a href="https://www.lmsys.org/blog/2026-04-25-deepseek-v4/">[4]</a>。DeepInfer 出来以后，问题换成了另一个：同一套 kernel 之上，SGLang 还多做了什么。</p><p>**主线**：DeepSeek 先用模型结构逼 SGLang 改引擎，再开源 kernel 让它接进来，最后自己发了一个引擎；SGLang 从推荐引擎变成引擎加服务系统，比的是谁能把同一套 kernel 放进更完整的线上系统。</p><p>**读完这一篇**：能说清 DeepSeek 每个开源组件在 SGLang 里落到哪个开关，关掉以后回到什么实现。能从 V4、V4.1 的 Day 0 博客里认出哪些改动进了缓存系统，哪些只对这一个模型有效。拿到 DeepInfer 和 SGLang 的对比数字，知道先对齐哪几项测法再下结论。</p><p>**代码**：这一篇不另写模拟器，实验只用 sglang.benchmark.serving 和启动日志，压测方法沿用 [SGL-03｜上手｜指标与压测：TTFT、TPOT、ITL 与 goodput](./03-bench.md)。源码链接指向主干 8fabf5e，例如 MLA 注意力在 <a href="https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/models/deepseek_v2.py#L2013">deepseek_v2.py:2013</a>，DeepEP 分发在 <a href="https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/moe/token_dispatcher/deepep.py#L983">deepep.py:983</a>，有界重放的开关在 <a href="https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/exec_.py#L168">exec_.py:168</a>，Engram 的配置在 <a href="https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/engram_config.py#L41">engram_config.py:41</a>。数字来自 DeepSeek 官方仓库、LMSYS 博客和 DeepInfer README，大多是项目方自测。</p>
 
-# 导读 · 结论先行
+# 导读：结论先行
 
-1. **模型结构先于 kernel 改写了引擎。**V2 的 MLA 让 v0.3 做了权重吸收，DeepSeek 模型的 decode 最多快 7 倍。V3 的 671B MoE 让 v0.4 加了 DP 注意力，v0.4.1 首日支持 V3，V3 的 README 把 SGLang 列为推荐的推理方式[[5]](https://www.lmsys.org/blog/2024-09-04-sglang-v0-3/)[[6]](https://www.lmsys.org/blog/2024-12-04-sglang-v0-4/)[[7]](https://github.com/sgl-project/sglang/releases/tag/v0.4.1)[[8]](https://github.com/deepseek-ai/DeepSeek-V3)。
-2. **开源周交出了 kernel，SGLang 把它们接成后端。**FlashMLA、DeepEP、DeepGEMM、EPLB、3FS 各自落到一个开关上，关掉就回到 SGLang 自己的实现。LMSYS 用这套组件在 96 张 H100 上复现了 PD 分离加大规模 EP，每节点输入 52.3k、输出 22.3k tok/s。
-3. **V4 把压力转到缓存系统。**滑窗加两种压缩注意力让一条请求同时持有几类长度不同的状态，ShadowRadix 用一棵树管住它们，10k token 的请求只留 128 个滑窗 token。V4.1 的 Engram、跨层共享和有界重放又加了新状态。这条线最后汇入了统一寻址。
-4. **DeepInfer 只覆盖引擎这一层。**它只跑 V4.1-Flash，做离线推理，没有 KV 缓存系统、PD 分离和多副本负载均衡。LMSYS 把它的特性接进 SGLang 后复测，prefill 最高快 1.04 倍，decode 每步短 1.1% 至 7.4%。
-5. **竞争点从 kernel 移到了服务层。**两边的 kernel 一样，差别在前缀缓存、PD、路由、多硬件和 RL 支持。读这类对比时先对齐测法，项目方自测的几个百分点不够决定选型。
+1. **模型结构先于 kernel 改写了引擎**。V2 的 MLA 让 v0.3 做了权重吸收，DeepSeek 模型的 decode 最多快 7 倍。V3 的 671B MoE 让 v0.4 加了 DP 注意力，v0.4.1 首日支持 V3，V3 的 README 把 SGLang 列为推荐的推理方式[[5]](https://www.lmsys.org/blog/2024-09-04-sglang-v0-3/)[[6]](https://www.lmsys.org/blog/2024-12-04-sglang-v0-4/)[[7]](https://github.com/sgl-project/sglang/releases/tag/v0.4.1)[[8]](https://github.com/deepseek-ai/DeepSeek-V3)。
+2. **开源周交出了 kernel，SGLang 把它们接成后端**。FlashMLA、DeepEP、DeepGEMM、EPLB、3FS 各自落到一个开关上，关掉就回到 SGLang 自己的实现。LMSYS 用这套组件在 96 张 H100 上复现了 PD 分离加大规模 EP，每节点输入 52.3k、输出 22.3k tok/s。
+3. **V4 把压力转到缓存系统**。滑窗加两种压缩注意力让一条请求同时持有几类长度不同的状态，ShadowRadix 用一棵树管住它们，10k token 的请求只留 128 个滑窗 token。V4.1 的 Engram、跨层共享和有界重放又加了新状态。这条线最后汇入了统一寻址。
+4. **DeepInfer 只覆盖引擎这一层**。它只跑 V4.1-Flash，做离线推理，没有 KV 缓存系统、PD 分离和多副本负载均衡。LMSYS 把它的特性接进 SGLang 后复测，prefill 最高快 1.04 倍，decode 每步短 1.1% 至 7.4%。
+5. **竞争点从 kernel 移到了服务层**。两边的 kernel 一样，差别在前缀缓存、PD、路由、多硬件和 RL 支持。读这类对比时先对齐测法，项目方自测的几个百分点不够决定选型。
 
 ![两年里 DeepSeek 三次改变了 SGLang 的工作重心](assets/21-deepseek/fig-01.svg)
 
@@ -16,7 +16,7 @@
 
 **📎 与系列其他文档的分工**：这一篇只讲 DeepSeek 带来的变化，各层机制默认已经熟悉。注意力后端的选择和 CUDA Graph 接入见 [SGL-10｜原理｜注意力后端：FlashInfer、FA3、Triton、TRTLLM 怎么选、怎么接进 CUDA Graph](./10-attention-backend.md)，TP、DP 注意力和 EP 的组合见 [SGL-11｜原理｜并行：TP、DP Attention、EP 怎么组合](./11-parallelism.md)，FP8 与 KV 量化见 [SGL-12｜原理｜量化：FP8、INT4 与 KV 量化怎么选](./12-quantization.md)，MTP 和投机解码的接受率见 [SGL-13｜原理｜投机解码：EAGLE、MTP、NGRAM 怎么选、怎么调](./13-speculative.md)，HiCache 三层缓存见 [SGL-14｜原理｜HiCache：显存、主机内存、远端存储三层 KV 缓存](./14-hicache.md)，PD 分离的传输见 [SGL-15｜原理｜PD 分离：prefill 和 decode 拆到两组卡上](./15-pd-disagg.md)，统一寻址和最近一个月的主干改动见 [SGL-20｜前沿｜42 天主干复盘：缓存寻址、PD 状态与投机解码的组合边界](./20-contrib.md)。
 
-# 第 1 章 · 问题：一串 DeepSeek 专用开关，各自对应什么
+# 第 1 章 问题：一串 DeepSeek 专用开关，各自对应什么
 
 部署 DeepSeek 模型时，SGLang 文档里会出现一串别的模型用不上的参数：--attention-backend flashmla、--moe-a2a-backend deepep、--enable-eplb、环境变量 SGLANG_ENABLE_JIT_DEEPGEMM，到了 V4.1 又多出 --engram-config 和 --speculative-algorithm DSPARK[[9]](https://docs.sglang.ai/basic_usage/deepseek_v3.html)[[10]](https://docs.sglang.io/docs/advanced_features/expert_parallelism)[[11]](https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1)。每个参数背后都是 DeepSeek 的一次开源或一种模型结构。不知道它们的来历，就很难判断哪个能关、关了掉多少、换卡以后还能不能用。
 
@@ -39,7 +39,7 @@
 | DeepInfer 和 SGLang 的范围、复测结果和测法差别 | 2.7、2.8、4.3 |
 | vLLM 在同一条线上怎么做 | 2.9 |
 
-# 第 2 章 · 原理：三个阶段，三种影响方式
+# 第 2 章 原理：三个阶段，三种影响方式
 
 ## 2.1 阶段一：模型结构逼引擎改
 
@@ -165,7 +165,7 @@ vLLM 和这条线的关系更早：DeepSeek 内部引擎和 DeepInfer 都从 vLL
 
 对使用者来说，DeepSeek 组件在两个引擎里都是可插拔的，选哪个引擎主要取决于缓存、PD 和路由这些服务层能力，以及团队已有的运维经验。
 
-# 第 3 章 · 源码：从 DeepSeek 组件追到 SGLang 的判定逻辑
+# 第 3 章 源码：从 DeepSeek 组件追到 SGLang 的判定逻辑
 
 下表按组件列出入口位置。读的时候先找开关在哪里被解析，再找它在哪里回退到默认实现，这两处决定了“开了但没生效”时去哪里查。
 
@@ -193,7 +193,7 @@ vLLM 和这条线的关系更早：DeepSeek 内部引擎和 DeepInfer 都从 vLL
 
 Engram 的配置校验里有一条容易踩：lookup 设为 peer_read 时会直接报错，除非 placement 是 gpu，因为互读的对象是各卡上的分片（[engram_config.py:58](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/engram_config.py#L58)）。V4 注意力后端的 auto 规则也写在开关说明里：不支持 flashmla_mega 的卡，或者非 PD 场景下注意力 TP 大于 1 时，解析为 flashmla，其余情况用 flashmla_mega，而 flashmla_mega 要求 V4.1 加 SM100 或 SM103（[deepseek_v4_hook.py:173](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/deepseek_v4_hook.py#L173)）。
 
-# 第 4 章 · 实验：逐项关掉 DeepSeek 组件，再对齐测法
+# 第 4 章 实验：逐项关掉 DeepSeek 组件，再对齐测法
 
 ## 4.1 V3 上逐项关掉组件
 
@@ -264,21 +264,21 @@ python -m sglang.benchmark.serving --backend sglang \
 
 prefill 统计所有 GPU 的完整 batch，避开开头和结尾的不满载区间；每个请求的新 token 要不同，否则重复 prompt 会让某些路径受益。两边的 Engram 放在同一个位置，草稿模型的冗余专家数一致。把这几项写进复测报告，结论才可复查。
 
-# 第 5 章 · 调过的开关和踩过的坑
+# 第 5 章：调过的开关和踩过的坑
 
 ## 5.1 踩过的坑
 
-> 💡 **踩过的坑**：**以为 MLA 模型默认就用 FlashMLA。**Hopper 上 MLA 默认后端是 FA3。手动换成 flashmla 后 page size 固定为 64，前缀缓存的命中粒度跟着变粗，短前缀业务的命中率会掉。现在先看启动日志里实际选中的后端和 page size，再决定换不换。
+> 💡 **踩过的坑**：**以为 MLA 模型默认就用 FlashMLA**。Hopper 上 MLA 默认后端是 FA3。手动换成 flashmla 后 page size 固定为 64，前缀缓存的命中粒度跟着变粗，短前缀业务的命中率会掉。现在先看启动日志里实际选中的后端和 page size，再决定换不换。
 
-> 💡 **踩过的坑**：**DeepGEMM 的 JIT 编译算进了压测。**第一次遇到新的 GEMM 形状要现场编译，首轮压测的 TTFT 被拉高一截，看起来像 DeepGEMM 比回退路径慢。后来固定先跑一轮预热。
+> 💡 **踩过的坑**：**DeepGEMM 的 JIT 编译算进了压测**。第一次遇到新的 GEMM 形状要现场编译，首轮压测的 TTFT 被拉高一截，看起来像 DeepGEMM 比回退路径慢。后来固定先跑一轮预热。
 
-> 💡 **踩过的坑**：**拿 545% 和 14.8k tok/s 当目标。**545% 是按 R1 定价算的理论值，DeepSeek 自己写明实际收入低得多。14.8k tok/s 是线上长上下文、高缓存命中下的平均数。对齐输入长度和命中率之前，这两个数不适合当目标。
+> 💡 **踩过的坑**：**拿 545% 和 14.8k tok/s 当目标**。545% 是按 R1 定价算的理论值，DeepSeek 自己写明实际收入低得多。14.8k tok/s 是线上长上下文、高缓存命中下的平均数。对齐输入长度和命中率之前，这两个数不适合当目标。
 
-> 💡 **踩过的坑**：**V4.1 的 RL rollout 没关有界重放。**decoder 一侧的有界重放对支持的配置默认开启，数值上和完整 prefill 不等价，rollout 的 logprob 和训练端对不上。RL 场景加 --no-enable-decoder-swa-bounded-replay。
+> 💡 **踩过的坑**：**V4.1 的 RL rollout 没关有界重放**。decoder 一侧的有界重放对支持的配置默认开启，数值上和完整 prefill 不等价，rollout 的 logprob 和训练端对不上。RL 场景加 --no-enable-decoder-swa-bounded-replay。
 
-> 💡 **踩过的坑**：**Engram 设了 peer_read 却放在主机内存。**服务直接起不来，报错说 peer_read 读的是 GPU 分片，需要 placement 为 gpu。两项要一起改。
+> 💡 **踩过的坑**：**Engram 设了 peer_read 却放在主机内存**。服务直接起不来，报错说 peer_read 读的是 GPU 分片，需要 placement 为 gpu。两项要一起改。
 
-> 💡 **踩过的坑**：**拿 LMSYS 和 DeepInfer 两边的数直接比。**两边的 prefill 计时窗口、输入是否重复、Engram 放置、冗余专家数都不同。只看结论里的倍数，会把测法差异当成引擎差异。
+> 💡 **踩过的坑**：**拿 LMSYS 和 DeepInfer 两边的数直接比**。两边的 prefill 计时窗口、输入是否重复、Engram 放置、冗余专家数都不同。只看结论里的倍数，会把测法差异当成引擎差异。
 
 ## 5.2 我们的看法
 
@@ -290,7 +290,7 @@ V4 和 V4.1 的意义比单个模型大。混合稀疏注意力、Engram、跨�
 
 接下来要盯的是 DeepSeek 下一代模型还在不在 SGLang 上做 Day 0，DeepInfer 会不会补上缓存和 PD，以及新开源的 kernel 是否继续先在 SGLang 里成为默认后端。如果 DeepInfer 开始做服务层，两边的关系会从上下游变成直接竞争。
 
-# 第 6 章 · 部署 DeepSeek 模型前的核对
+# 第 6 章：部署 DeepSeek 模型前的核对
 
 > 📌 **上线前逐条核对**
 > - 启动日志里确认实际选中的注意力后端和 page size，和预期一致

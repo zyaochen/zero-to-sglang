@@ -8,25 +8,25 @@
 >
 > **代码**：[zero-to-sglang/02-ledger](../02-ledger)。sim_ledger.py 和 sim_roofline.py 只用标准库，CPU 上能跑。切池逻辑按主干 8fabf5e 逐行核对，模型结构取自各家 config.json。
 
-# 导读 · 结论先行
+# 导读：结论先行
 
-1. **同一张 80 GB 卡，KV 池能差 10 倍。**Qwen3-8B 单卡有 50 GiB 的 KV 池，gpt-oss-120b 单卡只剩 4.9 GiB，连一条 131K 的满长请求都放不下。差别全在权重占了多少，以及每个 token 的 KV 有多大。
-2. **每 token 的 KV 字节由注意力结构决定，差距可达 40 倍。**Llama-3.1-70B 如果用 MHA 是每 token 2.5 MB，GQA 压到 320 KB；DeepSeek-V3 的 MLA 只存 576 维 latent，每 token 68.6 KB[[1]](https://arxiv.org/abs/2305.13245)[[2]](https://arxiv.org/abs/2405.04434)。选模型的时候就已经决定了池子能装多少。
-3. **TP 加卡不一定省 KV。**KV 头按 TP 切分，切到每卡 1 个头就切不动了，再加卡只是重复存。Qwen3-235B 只有 4 个 KV 头，TP4 和 TP8 每卡每 token 都是 47 KB。MLA 更彻底，每张卡都存完整一份 latent。
-4. **decode 在任何 batch 下都受带宽限制。**权重可以被 batch 摊薄，KV 不行，每个请求读自己的上下文。Qwen3-8B 在 4096 上下文下，算术强度的上限约 29 FLOP/B，离 H100 的拐点 295 差一个数量级[[3]](https://dl.acm.org/doi/10.1145/1498765.1498785)[[4]](https://arxiv.org/abs/2211.05102)。所以想提高 decode 吞吐，只能减少每 token 要读的字节，或者让更多请求共享读到的字节。
-5. **MoE 的小 batch decode 对 batch 特别敏感。**batch 从 1 涨到 8，Qwen3-235B 每层要读的专家从 8 个涨到 52 个，单步下限从 0.86 ms 涨到 4.16 ms。稠密模型同样的变化只多读一点 KV。
+1. **同一张 80 GB 卡，KV 池能差 10 倍**。Qwen3-8B 单卡有 50 GiB 的 KV 池，gpt-oss-120b 单卡只剩 4.9 GiB，连一条 131K 的满长请求都放不下。差别全在权重占了多少，以及每个 token 的 KV 有多大。
+2. **每 token 的 KV 字节由注意力结构决定，差距可达 40 倍**。Llama-3.1-70B 如果用 MHA 是每 token 2.5 MB，GQA 压到 320 KB；DeepSeek-V3 的 MLA 只存 576 维 latent，每 token 68.6 KB[[1]](https://arxiv.org/abs/2305.13245)[[2]](https://arxiv.org/abs/2405.04434)。选模型的时候就已经决定了池子能装多少。
+3. **TP 加卡不一定省 KV**。KV 头按 TP 切分，切到每卡 1 个头就切不动了，再加卡只是重复存。Qwen3-235B 只有 4 个 KV 头，TP4 和 TP8 每卡每 token 都是 47 KB。MLA 更彻底，每张卡都存完整一份 latent。
+4. **decode 在任何 batch 下都受带宽限制**。权重可以被 batch 摊薄，KV 不行，每个请求读自己的上下文。Qwen3-8B 在 4096 上下文下，算术强度的上限约 29 FLOP/B，离 H100 的拐点 295 差一个数量级[[3]](https://dl.acm.org/doi/10.1145/1498765.1498785)[[4]](https://arxiv.org/abs/2211.05102)。所以想提高 decode 吞吐，只能减少每 token 要读的字节，或者让更多请求共享读到的字节。
+5. **MoE 的小 batch decode 对 batch 特别敏感**。batch 从 1 涨到 8，Qwen3-235B 每层要读的专家从 8 个涨到 52 个，单步下限从 0.86 ms 涨到 4.16 ms。稠密模型同样的变化只多读一点 KV。
 
 ![同一张 80 GB 卡，KV 池从 5 GiB 到 50 GiB 不等](assets/02-ledger/fig-01.svg)
 
 **📎 与系列其他文档的分工**：本篇把模型结构换算成 SGLang 启动日志里的数字：权重多大，每 token 的 KV 多少字节，一张卡能放多少 token，decode 一步要读多少字节。注意力和 MoE 的结构只讲到能算账为止。启动链路和 mem_fraction_static 的推导在 [SGL-01｜上手｜第一个服务：安装、启动、发请求和读懂启动日志](./01-first-server.md) 已经讲过，这里直接用结论；账本里的 KV 池怎么被切成页、怎么分配给请求，留给 [SGL-07｜原理｜内存池与页表：req_to_token、token_to_kv 与 page size](./07-memory-pool.md)。
 
-# 第 1 章 · 问题：一张卡能装多少，装进去跑多快
+# 第 1 章 问题：一张卡能装多少，装进去跑多快
 
-[SGL-01｜上手｜第一个服务：安装、启动、发请求和读懂启动日志](./01-first-server.md) 用 Qwen3-8B 走通了启动，日志里的 36.7 万 token 和公式对上了。换一个模型，问题马上变复杂：
+[SGL-01｜上手｜第一个服务：安装、启动、发请求和读懂启动日志](./01-first-server.md) 用 Qwen3-8B 走通了启动，日志里的 367k token 和公式对上了。换一个模型，问题马上变复杂：
 
 - gpt-oss-120b 单卡能起，启动日志却多出一行 swa_layer_tokens，两个数字哪个才是容量？
 - Qwen3-235B 从 4 卡扩到 8 卡，KV 池变大了，每 token 的 KV 却没变小，为什么？
-- DeepSeek-V3 用 8 张 H200，每卡 KV 池 45 GiB，可 MLA 的 latent 那么小，为什么只装得下 70 万 token？
+- DeepSeek-V3 用 8 张 H200，每卡 KV 池 45 GiB，可 MLA 的 latent 那么小，为什么只装得下 700k token？
 - 同一张卡上 decode 从 batch 32 加到 64，吞吐只涨了 28%，是调度没做好，还是物理上限？
 - one_batch 测出 decode 一步 6.2 ms，这算快还是慢？
 
@@ -41,7 +41,7 @@
 | MoE 小 batch 延迟抖得厉害 | 命中专家数随 batch 的变化 | 2.6 |
 | 不知道实测离上限多远 | MBU、MFU | 2.7、4.4 |
 
-# 第 2 章 · 原理：显存账本与 Roofline
+# 第 2 章 原理：显存账本与 Roofline
 
 ## 2.1 每卡显存分四段
 
@@ -57,13 +57,13 @@ F${}_{0}$ 是加载权重前的空闲显存，F${}_{1}$ 是加载后的空闲显
 
 池子的 GiB 数除以每 token 的字节数，就是 max_total_num_tokens。每 token 字节数由注意力结构决定，SGLang 在主干里按三种结构分别计价。
 
-**MHA 和 GQA。**每层存 K、V 两份，每份是 KV 头数乘以 head_dim。TP 切分时 KV 头平均分到各卡，但每卡至少保留 1 个：
+**MHA 和 GQA**。每层存 K、V 两份，每份是 KV 头数乘以 head_dim。TP 切分时 KV 头平均分到各卡，但每卡至少保留 1 个：
 
 $$b_{tok} = 2\times L\times \max\left(1, \left\lfloor\frac{H_{kv}}{tp}\right\rfloor\right)\times d_{head}\times s$$
 
 这条下限来自 [model_config.py 的 get_num_kv_heads](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/configs/model_config.py#L1718)，注释原话是头数比 TP 组少时每卡保留一个。MQA 把 KV 头压到 1 个[[5]](https://arxiv.org/abs/1911.02150)，GQA 取中间值，Llama-3.1-70B 和 Qwen3-8B 都是 8 个头[[1]](https://arxiv.org/abs/2305.13245)[[6]](https://huggingface.co/Qwen/Qwen3-8B/blob/main/config.json)。Llama-3.1-70B 假如保留 64 个 KV 头，每 token 是 2560 KB，GQA 后是 320 KB，正好八分之一。
 
-**MLA。**DeepSeek-V2 引入的 MLA 把 K、V 压成一个 512 维的 latent，再加 64 维单独存的 RoPE 分量，推理时把上投影矩阵吸收进 Q 和输出投影，KV cache 里只存这 576 维[[2]](https://arxiv.org/abs/2405.04434)[[7]](https://arxiv.org/abs/2412.19437)：
+**MLA**。DeepSeek-V2 引入的 MLA 把 K、V 压成一个 512 维的 latent，再加 64 维单独存的 RoPE 分量，推理时把上投影矩阵吸收进 Q 和输出投影，KV cache 里只存这 576 维[[2]](https://arxiv.org/abs/2405.04434)[[7]](https://arxiv.org/abs/2412.19437)：
 
 $$b_{tok} = (d_c + d_{rope})\times L\times s = (512 + 64)\times 61\times 2 \approx 68.6\ \mathrm{KB}$$
 
@@ -87,7 +87,7 @@ $$b_{tok} = b_{full} + \rho\times b_{swa},\quad N_{swa} = \rho\times N_{full}$$
 Use sliding window memory pool. full_layer_tokens=79219, swa_layer_tokens=63375
 ```
 
-full_layer_tokens 才是 max_total_num_tokens，决定能驻留多少上下文。swa_layer_tokens 只要够所有在跑请求的窗口用就行。按每个请求平均 4096 token 算，单卡能驻留 19 条，每条在滑窗池里只占窗口 128 加驱逐间隔 128 再加两页，外加 overlap 调度下两个在途的 prefill chunk，总共约 2.1 万 token，只用了 63,375 的三分之一。剩下三分之二是白白开出来的。
+full_layer_tokens 才是 max_total_num_tokens，决定能驻留多少上下文。swa_layer_tokens 只要够所有在跑请求的窗口用就行。按每个请求平均 4096 token 算，单卡能驻留 19 条，每条在滑窗池里只占窗口 128 加驱逐间隔 128 再加两页，外加 overlap 调度下两个在途的 prefill chunk，总共约 21k token，只用了 63,375 的三分之一。剩下三分之二是白白开出来的。
 
 把 ρ 降到 0.25，每 token 计价变成 45 KB，同样的池子多装 44% 的 token。再把 mem_fraction_static 提到 0.9、max_running_requests 压到 256，req_to_token 表从 1.00 GiB 降到 0.13 GiB，KV 池涨到 10.4 GiB，max_total_num_tokens 变成 24.3 万，满长请求能装 1.9 条。代价和边界放在 5.2 节讲。
 
@@ -120,7 +120,7 @@ $$t \ge \max\left(\frac{\mathrm{FLOP}}{P_{peak}}, \frac{\mathrm{Bytes}}{B_{HBM}}
 
 H100 SXM 的 BF16 稠密峰值是 989 TFLOPS，HBM 带宽 3.35 TB/s[[15]](https://www.nvidia.com/en-us/data-center/h100/)，两者之比 295 FLOP/B 就是拐点。算术强度 I 低于拐点，时间由搬字节决定；高于拐点，由算力决定。FP8 峰值翻倍，拐点移到 591。H200 算力不变、带宽升到 4.8 TB/s，拐点降到 412。
 
-**decode 一步。**batch 为 b、每个请求上下文为 c 时，要读的字节是全部权重加上 b 个请求各自的 KV，FLOP 约是每 token 2 倍激活参数量乘以 b，再加注意力：
+**decode 一步**。batch 为 b、每个请求上下文为 c 时，要读的字节是全部权重加上 b 个请求各自的 KV，FLOP 约是每 token 2 倍激活参数量乘以 b，再加注意力：
 
 $$I_{decode} \approx \frac{2N\cdot b + F_{attn}(b,c)}{s_w N + b\cdot c\cdot b_{tok}}$$
 
@@ -132,7 +132,7 @@ b 小的时候分母被权重主导，强度约等于 b；b 大了以后分母�
 
 要让 decode 吞吐继续涨，我们只找到两条路。第一条路是减少每个 token 要读的 KV 字节：上下文缩到 1024、KV 换 FP8 之后，强度极限从 29 升到约 208，batch 512 的下限是 16.06 ms，吞吐 31,887 tok/s，是 4096 上下文 BF16 KV 时 batch 64 的 8 倍。第二条路是让多个请求共享同一段 KV 的读取，共享前缀的注意力 kernel 就是这个思路，见 [SGL-08｜原理｜RadixAttention：基数树的匹配、插入、加锁与驱逐](./08-radix-attention.md)。
 
-**prefill 一个 chunk。**n 个 token 共享一次权重读取，强度约等于 n。Qwen3-8B 从 295 个 token 起转为算力瓶颈。chunk 继续加大，tok/s 反而下降：1024 时 64,063 tok/s，16384 时 49,530 tok/s，因为注意力 FLOP 随 chunk 长度平方增长。这也是 chunked prefill 默认切到 8192 或 16384 的部分原因，切块对算力利用率几乎无损，具体权衡见 [SGL-06｜原理｜Chunked prefill：切块大小、mixed chunk 与 TTFT / ITL 的取舍](./06-chunked-prefill.md)。
+**prefill 一个 chunk**。n 个 token 共享一次权重读取，强度约等于 n。Qwen3-8B 从 295 个 token 起转为算力瓶颈。chunk 继续加大，tok/s 反而下降：1024 时 64,063 tok/s，16384 时 49,530 tok/s，因为注意力 FLOP 随 chunk 长度平方增长。这也是 chunked prefill 默认切到 8192 或 16384 的部分原因，切块对算力利用率几乎无损，具体权衡见 [SGL-06｜原理｜Chunked prefill：切块大小、mixed chunk 与 TTFT / ITL 的取舍](./06-chunked-prefill.md)。
 
 ## 2.6 MoE：batch 决定读多少专家
 
@@ -172,7 +172,7 @@ decode 看 MBU，因为它受带宽限制；prefill 看 MFU，因为它受算力
 
 ![账本的物理上限相同，KV 的记账方式不同](assets/02-ledger/fig-05.svg)
 
-# 第 3 章 · 源码走读：账本在主干的哪几行
+# 第 3 章 源码走读：账本在主干的哪几行
 
 按 KV 池从算预算到切成两个池的顺序读。行号对应主干 8fabf5e。
 
@@ -199,7 +199,7 @@ decode 看 MBU，因为它受带宽限制；prefill 看 MFU，因为它受算力
 
 实测工具是 [benchmark/one_batch.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/benchmark/one_batch.py)。它不起服务，直接用底层 ModelRunner 跑一个静态 batch：先 prefill，再 decode 若干步，从第二个输出 token 起取中位数作为 median_decode_latency（第 880 行）。--result-filename 默认是 result.jsonl，结果按行追加（第 1004 行），多次运行会叠在同一个文件里，我们吃过一次亏以后，换场景前都会换文件名或用 --run-name 区分。--load-format dummy 用随机权重，不用下载 checkpoint 就能测速度[[20]](https://docs.sglang.io/docs/developer_guide/benchmark_and_profiling)。
 
-# 第 4 章 · 实验：算账、对账、测利用率
+# 第 4 章 实验：算账、对账、测利用率
 
 ## 4.1 十个场景的对照
 
@@ -310,7 +310,7 @@ decode 的下限按平均上下文 input + output/2 算。MBU 稳定在 74% 说�
 
 > 💡 **实验记录**：我们用线上的模型和卡跑了一遍：先 sim_ledger 预测 token 数，启动后和日志对账；再用 one_batch 扫 batch 1、2、4、8、16、32、64，算出每档 MBU，画出 decode 吞吐随 batch 的曲线，标出 KV 池能驻留的上限。MoE 模型重点看 1 到 8 之间单步时间涨了几倍，再和 2.6 节的公式对比，差得越多说明路由越偏。代码在 [README.md](../02-ledger/README.md)。
 
-# 第 5 章 · 调过的参数和踩过的坑
+# 第 5 章：调过的参数和踩过的坑
 
 ## 5.1 影响账本的参数
 
@@ -328,7 +328,7 @@ decode 的下限按平均上下文 input + output/2 算。MBU 稳定在 74% 说�
 
 > 💡 **踩过的坑**：我们曾把 mem_fraction_static 当成 KV 占显存的比例。Qwen3-8B 在 H100 上 f 是 0.83，KV 池只占 79.65 GiB 的 63%。另外 f 调高拿走的是激活余量，KV 池涨了，能跑的最大 chunk 和 Graph 档位没变，最长输入一来就可能 OOM。现在每次改完都用最长输入跑一次。
 
-> 💡 **踩过的坑**：部署滑窗模型时，我们只看了 max_total_num_tokens，忽略了 swa token usage。ρ 调低后滑窗池变小，短请求多、并发高时滑窗池先满，整体 token usage 顶到 1，调度器开始排队，可全注意力池还有大量空间。按 compute_swa_request_cap 的口径，gpt-oss 在 256 条并发、page_size 为 1 时滑窗池最坏要约 8.2 万 token，ρ=0.25 只给了 6.1 万。后来上线后都盯着运行日志里的 swa token usage，持续高于 full 就把 ρ 调回去一点。
+> 💡 **踩过的坑**：部署滑窗模型时，我们只看了 max_total_num_tokens，忽略了 swa token usage。ρ 调低后滑窗池变小，短请求多、并发高时滑窗池先满，整体 token usage 顶到 1，调度器开始排队，可全注意力池还有大量空间。按 compute_swa_request_cap 的口径，gpt-oss 在 256 条并发、page_size 为 1 时滑窗池最坏要约 82k token，ρ=0.25 只给了 6.1 万。后来上线后都盯着运行日志里的 swa token usage，持续高于 full 就把 ρ 调回去一点。
 
 > 💡 **踩过的坑**：以为显式设了 max_running_requests 就会按请求上限精确切滑窗池。这条路径还要求关闭 radix cache 并开着 chunked prefill，三个条件缺一个就仍按 ρ 切。关 radix cache 意味着放弃前缀复用，对多轮对话和共享系统提示词的业务通常不划算。
 
@@ -344,7 +344,7 @@ decode 的下限按平均上下文 input + output/2 算。MBU 稳定在 74% 说�
 
 看新模型时，第一眼看三个数：KV 头数（或者是不是 MLA）、有没有滑窗层、k/E 是多少。这三个数基本决定了它在 SGLang 里的容量曲线和小 batch 延迟曲线，比参数量本身更能说明部署难度。
 
-# 第 6 章 · 上线核对和下一步
+# 第 6 章：上线核对和下一步
 
 > 📌 **上线前逐条核对**
 > - 用 sim_ledger.py 预测 max_total_num_tokens，和启动日志偏差在 2% 以内

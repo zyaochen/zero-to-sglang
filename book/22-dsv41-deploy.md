@@ -1,14 +1,14 @@
 # SGL-22｜实战｜DeepSeek-V4.1-Flash：消费级显卡与 H20 上的 SGLang 部署
 
-> 🎯 <p><b>遇到的问题</b>：DeepSeek-V4.1-Flash 的 checkpoint 有 510 GB，比 V4-Flash 的 159 GB 大了两倍多，原来两张 A100 能跑 V4-Flash 的机器，换成 V4.1 直接放不下<a href="https://codersera.com/blog/run-deepseek-v4-flash-locally-full-2026-setup-guide/">[1]</a><a href="https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash">[2]</a>。</p><p>SGLang 官方预览镜像只验证了 H200、B200、B300 和 GB300，H20 和消费级显卡都不在列表里<a href="https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1">[3]</a>。这一篇把社区里能跑通的几条路线整理成可以照抄的步骤，从一张 16 GB 的 5070 Ti 一直排到 8 卡 H20。</p><p><b>主线</b>：先按 checkpoint 的三块构成算账，再按显存和内存把机器分档：消费级卡靠 CPU 或 SSD 托住专家和 Engram，H20 靠 TP8 放下整模型，再用 Engram 放置和 DSpark 在 KV 容量与单流速度之间取舍。</p><p><b>读完这一篇</b>：拿到一台机器，能先算出它落在哪一档，再选对引擎和启动参数。消费级卡知道专家、Engram 和 KV 各放哪一层存储，H20 知道 Engram 放置和 DSpark 两个开关分别换来什么。拿到别人的 tok/s，知道先对齐硬件、模型版本和测法再比较。</p><p><b>数据来源</b>：8×H20-3e 有一组 SGLang 维护者贴出的公开实测<a href="https://github.com/sgl-project/sglang/issues/46310">[4]</a>，4×RTX PRO 6000 有一个社区部署仓库和一份同机对照报告<a href="https://github.com/sybil-solutions/deepseek-v4.1-flash-4x-rtx-pro-6000">[5]</a><a href="https://github.com/commdata2338/deepseek-v4.1-flash-1017-4x-rtx-pro-6000-benchmark">[6]</a>，消费级单卡和双卡来自两个社区仓库。H20 96G 版本没有同卡数据，它的数字和各档显存预算按带宽、权重体积推算，正文标为<b>估算</b>。压测方法沿用 [SGL-03｜上手｜指标与压测：TTFT、TPOT、ITL 与 goodput](./03-bench.md)。</p><p><b>代码</b>：配套实验在 <a href="../22-dsv41-deploy">zero-to-sglang/22-dsv41-deploy</a>。<a href="../22-dsv41-deploy/plan.py">plan.py</a> 输入卡型、卡数和主机内存，算出档位、每卡显存账和启动命令，有公开实测的配置会把实测行一起打出来。<a href="../22-dsv41-deploy/host_setup.sh">host_setup.sh</a> 是 3.1 节的三项主机设置，<a href="../22-dsv41-deploy/bench_h20.sh">bench_h20.sh</a> 是 4.7 节的并发扫描，跑完自动汇总每档的吞吐、TTFT 和 ITL。<a href="../22-dsv41-deploy/smoke.py">smoke.py</a> 是第 7 章的冒烟测试。plan.py 和 test_plan.py 只用标准库，plan.py 带 21 个单测，离线就能跑，不需要 GPU；smoke.py 和 bench_h20.sh 要对着已起好的服务跑。</p>
+> 🎯 <p>**遇到的问题**：DeepSeek-V4.1-Flash 的 checkpoint 有 510 GB，比 V4-Flash 的 159 GB 大了两倍多，原来两张 A100 能跑 V4-Flash 的机器，换成 V4.1 直接放不下<a href="https://codersera.com/blog/run-deepseek-v4-flash-locally-full-2026-setup-guide/">[1]</a><a href="https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash">[2]</a>。</p><p>SGLang 官方预览镜像只验证了 H200、B200、B300 和 GB300，H20 和消费级显卡都不在列表里<a href="https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1">[3]</a>。这一篇把社区里能跑通的几条路线整理成可以照抄的步骤，从一张 16 GB 的 5070 Ti 一直排到 8 卡 H20。</p><p>**主线**：先按 checkpoint 的三块构成算账，再按显存和内存把机器分档：消费级卡靠 CPU 或 SSD 托住专家和 Engram，H20 靠 TP8 放下整模型，再用 Engram 放置和 DSpark 在 KV 容量与单流速度之间取舍。</p><p>**读完这一篇**：拿到一台机器，能先算出它落在哪一档，再选对引擎和启动参数。消费级卡知道专家、Engram 和 KV 各放哪一层存储，H20 知道 Engram 放置和 DSpark 两个开关分别换来什么。拿到别人的 tok/s，知道先对齐硬件、模型版本和测法再比较。</p><p>**数据来源**：8×H20-3e 有一组 SGLang 维护者贴出的公开实测<a href="https://github.com/sgl-project/sglang/issues/46310">[4]</a>，4×RTX PRO 6000 有一个社区部署仓库和一份同机对照报告<a href="https://github.com/sybil-solutions/deepseek-v4.1-flash-4x-rtx-pro-6000">[5]</a><a href="https://github.com/commdata2338/deepseek-v4.1-flash-1017-4x-rtx-pro-6000-benchmark">[6]</a>，消费级单卡和双卡来自两个社区仓库。H20 96G 版本没有同卡数据，它的数字和各档显存预算按带宽、权重体积推算，正文标为**估算**。压测方法沿用 [SGL-03｜上手｜指标与压测：TTFT、TPOT、ITL 与 goodput](./03-bench.md)。</p><p>**代码**：配套实验在 <a href="../22-dsv41-deploy">zero-to-sglang/22-dsv41-deploy</a>。<a href="../22-dsv41-deploy/plan.py">plan.py</a> 输入卡型、卡数和主机内存，算出档位、每卡显存账和启动命令，有公开实测的配置会把实测行一起打出来。<a href="../22-dsv41-deploy/host_setup.sh">host_setup.sh</a> 是 3.1 节的三项主机设置，<a href="../22-dsv41-deploy/bench_h20.sh">bench_h20.sh</a> 是 4.7 节的并发扫描，跑完自动汇总每档的吞吐、TTFT 和 ITL。<a href="../22-dsv41-deploy/smoke.py">smoke.py</a> 是第 7 章的冒烟测试。plan.py 和 test_plan.py 只用标准库，plan.py 带 21 个单测，离线就能跑，不需要 GPU；smoke.py 和 bench_h20.sh 要对着已起好的服务跑。</p>
 
-# 导读 · 结论先行
+# 导读：结论先行
 
-1. **先看放得下，再谈跑得快。**510 GB 分成两块：骨干约 307 GB，含 FP8 稠密层和 FP4 路由专家，Engram 两张 FP8 查找表约 203 GB[[7]](https://unsloth.ai/docs/models/deepseek-v4.1-flash)[[8]](https://www.modemguides.com/blogs/ai-infrastructure/run-deepseek-v4-1-flash-locally-hardware-reality-check)。Engram 每个 token 只按行读几条，可以放主机内存甚至 NVMe，骨干里的路由专家也能放主机内存，所以消费级机器的门槛落在主机内存上，显卡反而只要 16 GB[[9]](https://github.com/05yuki/deepseek-v4.1-flash-1017-ktransformers)。
-2. **KV 每 token 890 字节只在 SM100 上成立。**这个数是 V4.1 原生 KV 格式下的体积[[8]](https://www.modemguides.com/blogs/ai-infrastructure/run-deepseek-v4-1-flash-locally-hardware-reality-check)，SGLang 只在 SM100 和 SM103 上用它，H20 和 RTX 50 系默认退回 V4 的旧布局。本篇在非 SM100 卡上按每 token 约 1790 字节估，8 卡 H20 留 Engram 后每卡约 20.7 GB KV、约 1200 万 token（**估算**），容量依然宽裕。
-3. **H20-3e 已经有实测。**8 卡 TP8 加 DSpark，8K 输入、8 并发总输出 984 tok/s，TPOT 5.56 ms。输入拉到 64K 掉到 217 tok/s，长上下文输给另一个引擎 25%，瓶颈在索引器和旧 KV 布局[[4]](https://github.com/sgl-project/sglang/issues/46310)。96G 版本带宽低约 17%，按比例打折估。
-4. **四张 RTX PRO 6000 可以走 SGLang 原生 TP4。**社区配方把 Engram 放 NVMe 加 64 GiB 内存缓存，128 GB 内存的机器就能起服务，8K 输入单流 196 tok/s、8 并发 705 tok/s[[5]](https://github.com/sybil-solutions/deepseek-v4.1-flash-4x-rtx-pro-6000)。同一台机器上，一个 vLLM 分支快 1.34 至 2.58 倍[[6]](https://github.com/commdata2338/deepseek-v4.1-flash-1017-4x-rtx-pro-6000-benchmark)。少于四张卡就走 SGLang 加 KT-Kernel，两张 5070 Ti 加 512 GB DDR4 单流 37 至 50 tok/s[[9]](https://github.com/05yuki/deepseek-v4.1-flash-1017-ktransformers)。
-5. **后端显式写出来，再到日志里核对。**手动把后端改错，FP8 GEMM 会退回 Triton 实现，单流吞吐掉一大半[[3]](https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1)。H20 不在验证矩阵里，第 7 章列了启动日志里要逐行核对的几条，每次部署先看这些。
+1. **先看放得下，再谈跑得快**。510 GB 分成两块：骨干约 307 GB，含 FP8 稠密层和 FP4 路由专家，Engram 两张 FP8 查找表约 203 GB[[7]](https://unsloth.ai/docs/models/deepseek-v4.1-flash)[[8]](https://www.modemguides.com/blogs/ai-infrastructure/run-deepseek-v4-1-flash-locally-hardware-reality-check)。Engram 每个 token 只按行读几条，可以放主机内存甚至 NVMe，骨干里的路由专家也能放主机内存，所以消费级机器的门槛落在主机内存上，显卡反而只要 16 GB[[9]](https://github.com/05yuki/deepseek-v4.1-flash-1017-ktransformers)。
+2. **KV 每 token 890 字节只在 SM100 上成立**。这个数是 V4.1 原生 KV 格式下的体积[[8]](https://www.modemguides.com/blogs/ai-infrastructure/run-deepseek-v4-1-flash-locally-hardware-reality-check)，SGLang 只在 SM100 和 SM103 上用它，H20 和 RTX 50 系默认退回 V4 的旧布局。本篇在非 SM100 卡上按每 token 约 1790 字节估，8 卡 H20 留 Engram 后每卡约 20.7 GB KV、约 12M token（**估算**），容量依然宽裕。
+3. **H20-3e 已经有实测**。8 卡 TP8 加 DSpark，8K 输入、8 并发总输出 984 tok/s，TPOT 5.56 ms。输入拉到 64K 掉到 217 tok/s，长上下文输给另一个引擎 25%，瓶颈在索引器和旧 KV 布局[[4]](https://github.com/sgl-project/sglang/issues/46310)。96G 版本带宽低约 17%，按比例打折估。
+4. **四张 RTX PRO 6000 可以走 SGLang 原生 TP4**。社区配方把 Engram 放 NVMe 加 64 GiB 内存缓存，128 GB 内存的机器就能起服务，8K 输入单流 196 tok/s、8 并发 705 tok/s[[5]](https://github.com/sybil-solutions/deepseek-v4.1-flash-4x-rtx-pro-6000)。同一台机器上，一个 vLLM 分支快 1.34 至 2.58 倍[[6]](https://github.com/commdata2338/deepseek-v4.1-flash-1017-4x-rtx-pro-6000-benchmark)。少于四张卡就走 SGLang 加 KT-Kernel，两张 5070 Ti 加 512 GB DDR4 单流 37 至 50 tok/s[[9]](https://github.com/05yuki/deepseek-v4.1-flash-1017-ktransformers)。
+5. **后端显式写出来，再到日志里核对**。手动把后端改错，FP8 GEMM 会退回 Triton 实现，单流吞吐掉一大半[[3]](https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1)。H20 不在验证矩阵里，第 7 章列了启动日志里要逐行核对的几条，每次部署先看这些。
 
 ![先看放得下，再谈跑得快](assets/22-dsv41-deploy/fig-01.svg)
 
@@ -16,7 +16,7 @@
 
 **📎 与系列其他文档的分工**：显存和带宽的算法见 [SGL-02｜上手｜推理账本：显存、KV 与 Roofline](./02-ledger.md)，TP 和 EP 的取舍见 [SGL-11｜原理｜并行：TP、DP Attention、EP 怎么组合](./11-parallelism.md)，FP8 与 FP4 的量化格式见 [SGL-12｜原理｜量化：FP8、INT4 与 KV 量化怎么选](./12-quantization.md)，DSpark 背后的投机解码原理见 [SGL-13｜原理｜投机解码：EAGLE、MTP、NGRAM 怎么选、怎么调](./13-speculative.md)，HiCache 见 [SGL-14｜原理｜HiCache：显存、主机内存、远端存储三层 KV 缓存](./14-hicache.md)，PD 分离见 [SGL-15｜原理｜PD 分离：prefill 和 decode 拆到两组卡上](./15-pd-disagg.md)。V4 和 V4.1 在 SGLang 里引入的 ShadowRadix、有界重放和 Engram 配置的来龙去脉见 [SGL-21｜前沿｜DeepSeek 开源如何改写 SGLang：从 kernel 到 DeepInfer](./21-deepseek.md)。本篇只讲部署：哪台机器用哪条路线，命令怎么写，数字怎么验。
 
-# 第 1 章 · 部署前先回答的问题
+# 第 1 章：部署前先回答的问题
 
 V4.1-Flash 发布以后，社区里集中出现了下面几类问题。每一类在本篇都有对应的小节。
 
@@ -32,7 +32,7 @@ V4.1-Flash 发布以后，社区里集中出现了下面几类问题。每一类
 | 返回的 content 里混着 DSML 标记 | 没开 reasoning parser 和 tool-call parser | 4.3、7.3 |
 | RL rollout 的 logprob 和训练端对不上 | 有界重放默认开启，数值上和完整 prefill 不等价 | 6.1 |
 
-# 第 2 章 · 先算账：510 GB 由哪几块组成
+# 第 2 章 先算账：510 GB 由哪几块组成
 
 ## 2.1 checkpoint 的三块构成
 
@@ -54,7 +54,7 @@ V4.1-Flash 发布以后，社区里集中出现了下面几类问题。每一类
 
 V4.1 每层每个位置只存一个 512 维的 KV 隐向量，同时当 key 和 value 用。第 2 至 19 层按 2:1 压缩，第 20 层起 1:1，再叠一个 128 位置的滑动窗口。全模型只有 4 个 KV 源层和 8 个索引层，其他层跨层共享，长程检索用 top-512[[3]](https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1)[[2]](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash)。
 
-折算下来，全局 KV 每 token 约 890 字节，V4-Flash 是 3514 字节，100 万 token 不到 1 GB[[8]](https://www.modemguides.com/blogs/ai-infrastructure/run-deepseek-v4-1-flash-locally-hardware-reality-check)。这个数对应 V4.1 的原生格式：窗口 KV 是 32 元素分块的 FP8，压缩 KV 是 16 元素分块的 FP4。
+折算下来，全局 KV 每 token 约 890 字节，V4-Flash 是 3514 字节，1M token 不到 1 GB[[8]](https://www.modemguides.com/blogs/ai-infrastructure/run-deepseek-v4-1-flash-locally-hardware-reality-check)。这个数对应 V4.1 的原生格式：窗口 KV 是 32 元素分块的 FP8，压缩 KV 是 16 元素分块的 FP4。
 
 SGLang 选 KV 布局的逻辑在 [deepseek_v4_memory_pool.py:198](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/deepseek_v4_memory_pool.py#L198)。环境变量 SGLANG_DSV4_KV_LAYOUT 默认是 v4（[environ.py:1801](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/environ.py#L1801)），设成 auto 时只有 SM100 和 SM103 会用 V4.1 原生布局，显式设成 v41 又会断言架构必须是这两种。
 
@@ -78,7 +78,7 @@ H20 和 RTX 50 系因此都跑旧布局，单是压缩 KV 每 token 就要 584 �
 | 单卡 RTX PRO 6000 96G + KT | 非专家 12 GB + 专家 67.7 GB | 0 | 约 7 GB | 专家约 289 GB 常驻，Engram 读盘 |
 | RTX 5090 32G + KT | 非专家 12 GB + 专家 7.5 GB | 0 | 约 5 GB | 同上 |
 
-8 卡 H20 留 Engram 后的 20.7 GB KV，按旧布局每 token 约 1790 字节算能放约 1200 万 token，远超实际并发需要（**估算**）。所以 8 卡档 Engram 放不放主机都行，放主机换来的是更大的 CUDA Graph batch 和激活空间。4 卡档没得选，Engram 必须离开显存。4×PRO 6000 原生配方把 mem-fraction-static 提到 0.95，每卡 KV 约 14.4 GB，社区仓库实测的 token 池是 420 万[[5]](https://github.com/sybil-solutions/deepseek-v4.1-flash-4x-rtx-pro-6000)，和这里的估算同一量级。
+8 卡 H20 留 Engram 后的 20.7 GB KV，按旧布局每 token 约 1790 字节算能放约 12M token，远超实际并发需要（**估算**）。所以 8 卡档 Engram 放不放主机都行，放主机换来的是更大的 CUDA Graph batch 和激活空间。4 卡档没得选，Engram 必须离开显存。4×PRO 6000 原生配方把 mem-fraction-static 提到 0.95，每卡 KV 约 14.4 GB，社区仓库实测的 token 池是 420 万[[5]](https://github.com/sybil-solutions/deepseek-v4.1-flash-4x-rtx-pro-6000)，和这里的估算同一量级。
 
 ## 2.4 FP4 专家在 Hopper 上怎么算
 
@@ -98,7 +98,7 @@ vLLM 的 V4.1 recipe 写的最低显存是 614 GB，这个数默认 Engram 也�
 
 那篇的结论和这里一致：四张卡以上、整份能进显存时 vLLM 更快，单卡加大内存时 SGLang 加 KT-Kernel 更快。SGLang 在这一档的优势来自 KT-Kernel 这类异构后端可以直接接进来[[19]](https://github.com/kvcache-ai/ktransformers/blob/main/doc/en/DeepSeek-V4-Flash.md)，调度器、前缀缓存和 OpenAI 接口照常可用。
 
-# 第 3 章 · 消费级和工作站卡：KT-Kernel 混合与四卡原生
+# 第 3 章 消费级和工作站卡：KT-Kernel 混合与四卡原生
 
 ## 3.1 主线：16 GB 显卡加 512 GB 内存
 
@@ -244,7 +244,7 @@ docker compose exec deepseek python3 /opt/dsv41/boot.py smoke
 
 缓存未命中时读盘在关键路径上，单步耗时约等于未命中专家的读取时间加 GPU 计算时间。博客在 32 GB 内存、一块 2 TB NVMe 和一张 5090 上验证了 V4-Flash，输出和 Ollama 语义一致[[20]](https://www.lmsys.org/blog/2026-08-29-sglang-ssd-expert-pack/)。V4.1 还没有对应的 pack，这一档目前先用托管 API。
 
-# 第 4 章 · H20：公开实测和三套配置
+# 第 4 章 H20：公开实测和三套配置
 
 ## 4.1 镜像与硬件
 
@@ -365,7 +365,7 @@ sglang serve /models/DeepSeek-V4.1-Flash \
   --host 0.0.0.0 --port 30000
 ```
 
-每卡剩约 9.7 GB 给 KV，按旧布局约 500 万 token（**估算**），紧的是 CUDA Graph 和激活。max-running-requests 和 cuda-graph-max-bs 先设 16，OOM 就减半。H20 141G 版本 4 卡时每卡多出 45 GB，正好够塞下 Engram 的分片，但 KV 和激活几乎没有空间，仍然建议放主机。
+每卡剩约 9.7 GB 给 KV，按旧布局约 5M token（**估算**），紧的是 CUDA Graph 和激活。max-running-requests 和 cuda-graph-max-bs 先设 16，OOM 就减半。H20 141G 版本 4 卡时每卡多出 45 GB，正好够塞下 Engram 的分片，但 KV 和激活几乎没有空间，仍然建议放主机。
 
 ## 4.6 长上下文和多机
 
@@ -413,7 +413,7 @@ PORT=30000 OUT=results ./bench_h20.sh
 
 除第一行外都是估算，输入 8192、输出 1024，思考模式关闭。TTFT 包括 8K token 的 prefill，H20 的 prefill 受算力限制，TTFT 在这张表里比 decode 更难看，4.2 节 SGLang 的 TTFT 也比对照组高两倍多。真正上线前，用自己的 prompt 分布替换 random 数据集再测一遍。
 
-# 第 5 章 · 选卡：每一档的最佳卡型
+# 第 5 章 选卡：每一档的最佳卡型
 
 前三章按手头已有的机器给路线。这一章反过来，从还没买卡、要做预算的角度，把能跑 V4.1-Flash 的卡型排一遍。硬件参数取厂商公开规格，数据中心卡取 SXM 或 OAM 版本的 FP8 稠密算力，最少卡数按第 2 章的账推算。先看有公开实测的几套配置：
 
@@ -482,29 +482,29 @@ SM100 一代的卡单卡显存够大，2 至 4 张就能放下整个模型。卡
 
 预算不设限，选 B300 或 B200，卡少、FP4 原生、cookbook 验证过。Hopper 里选 H200。只能买 H20，优先 141G 版本，带宽高、有公开实测可对照，把它用在低并发长输出的负载上。小团队选四张 RTX PRO 6000 走原生路径，个人部署选 16 GB 的 RTX 50 系显卡，钱留给内存。表里的定位按公开数据和第 2 章的账推算，下单前先找同型号机器按 4.7 节的脚本压一次。
 
-# 第 6 章 · 调过的开关和踩过的坑
+# 第 6 章：调过的开关和踩过的坑
 
 ## 6.1 踩过的坑
 
-> 💡 **踩过的坑**：**H20 上照旧笔记改了 attention backend。**照着旧的 V3 部署笔记加了 --attention-backend fa3，服务能起来，单流只剩十几 tok/s。cookbook 写明后端选错会退到 Triton 的 \_w8a8_block_fp8_matmul，吃掉 bs=1 的大部分吞吐[[3]](https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1)。现在的做法是要么全交给默认选择，要么照 4.2 节的实测命令把后端整套写出来，两种都在日志里核对，不再零散地改单个参数。
+> 💡 **踩过的坑**：**H20 上照旧笔记改了 attention backend**。照着旧的 V3 部署笔记加了 --attention-backend fa3，服务能起来，单流只剩十几 tok/s。cookbook 写明后端选错会退到 Triton 的 \_w8a8_block_fp8_matmul，吃掉 bs=1 的大部分吞吐[[3]](https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1)。现在的做法是要么全交给默认选择，要么照 4.2 节的实测命令把后端整套写出来，两种都在日志里核对，不再零散地改单个参数。
 
-> 💡 **踩过的坑**：**拿 890 字节算 H20 的 KV 池。**按每 token 890 字节估 token 容量，起来以后日志里的 max_total_num_tokens 只有一半左右。H20 默认走 V4 旧布局（[deepseek_v4_memory_pool.py:198](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/deepseek_v4_memory_pool.py#L198)），890 字节只在 SM100 和 SM103 上成立。非 SM100 卡按约 1790 字节做容量规划，最终以日志为准。
+> 💡 **踩过的坑**：**拿 890 字节算 H20 的 KV 池**。按每 token 890 字节估 token 容量，起来以后日志里的 max_total_num_tokens 只有一半左右。H20 默认走 V4 旧布局（[deepseek_v4_memory_pool.py:198](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/deepseek_v4_memory_pool.py#L198)），890 字节只在 SM100 和 SM103 上成立。非 SM100 卡按约 1790 字节做容量规划，最终以日志为准。
 
-> 💡 **踩过的坑**：**Engram 放主机，但主机没开大页。**日志里出现 No huge pages: expect \~10x slower lookups（[engram.py:803](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/engram.py#L803)），TTFT 和 decode 都被查表拖慢。--engram-config 的 placement 设为 cpu 时，先确认透明大页可用，再看日志里 huge pages 的占比。
+> 💡 **踩过的坑**：**Engram 放主机，但主机没开大页**。日志里出现 No huge pages: expect \~10x slower lookups（[engram.py:803](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/engram.py#L803)），TTFT 和 decode 都被查表拖慢。--engram-config 的 placement 设为 cpu 时，先确认透明大页可用，再看日志里 huge pages 的占比。
 
-> 💡 **踩过的坑**：**还在用旧的 Engram 环境变量。**照着早期笔记用环境变量控制 Engram 放置，日志报 deprecated; use --engram-config（[deepseek_v4_hook.py:110](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/deepseek_v4_hook.py#L110)）。统一改成 --engram-config 的 JSON 写法。4.2 节命令里的 SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=0 是实测时的环境，照抄前先看日志里 Engram 表最终放在哪。
+> 💡 **踩过的坑**：**还在用旧的 Engram 环境变量**。照着早期笔记用环境变量控制 Engram 放置，日志报 deprecated; use --engram-config（[deepseek_v4_hook.py:110](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/deepseek_v4_hook.py#L110)）。统一改成 --engram-config 的 JSON 写法。4.2 节命令里的 SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=0 是实测时的环境，照抄前先看日志里 Engram 表最终放在哪。
 
-> 💡 **踩过的坑**：**消费级机器没改 THP 和 min_free_kbytes。**专家池分配大页时失败，退回 4 KB 页，decode 掉了一半，跑几个小时后又因为直接回收出现几秒的卡顿。3.1 节的三条主机设置要写进开机脚本。
+> 💡 **踩过的坑**：**消费级机器没改 THP 和 min_free_kbytes**。专家池分配大页时失败，退回 4 KB 页，decode 掉了一半，跑几个小时后又因为直接回收出现几秒的卡顿。3.1 节的三条主机设置要写进开机脚本。
 
-> 💡 **踩过的坑**：**4 卡 H20 照抄 8 卡命令。**Engram 留在显存，加载到一半 OOM。4 卡档 --engram-config 的 placement 必须是 cpu。另外 peer_read 只能配 GPU 放置，和 cpu 一起写服务直接拒绝启动。
+> 💡 **踩过的坑**：**4 卡 H20 照抄 8 卡命令**。Engram 留在显存，加载到一半 OOM。4 卡档 --engram-config 的 placement 必须是 cpu。另外 peer_read 只能配 GPU 放置，和 cpu 一起写服务直接拒绝启动。
 
-> 💡 **踩过的坑**：**四卡 PRO 6000 的 Engram 没有全部常驻。**Engram 表锁了 189.1 GiB，常驻率只有 86% 至 87%，服务时还在从盘上读，吞吐比同机的 vLLM 分支低一截[[6]](https://github.com/commdata2338/deepseek-v4.1-flash-1017-4x-rtx-pro-6000-benchmark)。内存在 256 GB 以上的机器，考虑把 Engram 整份放内存。客户端流式请求带 return_token_ids 会被 HTTP 400 拒掉，接 RL 或评测框架前先关掉这个字段。
+> 💡 **踩过的坑**：**四卡 PRO 6000 的 Engram 没有全部常驻**。Engram 表锁了 189.1 GiB，常驻率只有 86% 至 87%，服务时还在从盘上读，吞吐比同机的 vLLM 分支低一截[[6]](https://github.com/commdata2338/deepseek-v4.1-flash-1017-4x-rtx-pro-6000-benchmark)。内存在 256 GB 以上的机器，考虑把 Engram 整份放内存。客户端流式请求带 return_token_ids 会被 HTTP 400 拒掉，接 RL 或评测框架前先关掉这个字段。
 
-> 💡 **踩过的坑**：**RL rollout 没关有界重放。**decoder 一侧的有界重放默认开启，和完整 prefill 数值上不等价，rollout 的 logprob 与训练端对不上。RL 场景加 --no-enable-decoder-swa-bounded-replay，开关定义在 [exec\_.py:168](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/exec_.py#L168)。这个后端也拒绝 --enable-deterministic-inference。
+> 💡 **踩过的坑**：**RL rollout 没关有界重放**。decoder 一侧的有界重放默认开启，和完整 prefill 数值上不等价，rollout 的 logprob 与训练端对不上。RL 场景加 --no-enable-decoder-swa-bounded-replay，开关定义在 [exec\_.py:168](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/exec_.py#L168)。这个后端也拒绝 --enable-deterministic-inference。
 
-> 💡 **踩过的坑**：**V4-Flash 的数字直接套到 V4.1。**V4-Flash checkpoint 159 GB，V4.1-Flash 510 GB，骨干更大，还多了 Engram。KTransformers 文档和 SSD Expert Pack 的结果都是 V4-Flash 上的，挪到 V4.1 要按内存和带宽重新估。1017 版本换了 Engram 表，旧版本的 checkpoint 要整份重下。
+> 💡 **踩过的坑**：**V4-Flash 的数字直接套到 V4.1**。V4-Flash checkpoint 159 GB，V4.1-Flash 510 GB，骨干更大，还多了 Engram。KTransformers 文档和 SSD Expert Pack 的结果都是 V4-Flash 上的，挪到 V4.1 要按内存和带宽重新估。1017 版本换了 Engram 表，旧版本的 checkpoint 要整份重下。
 
-> 💡 **踩过的坑**：**首次启动当成了卡死。**KT 路径首次启动要编译 kernel、标定 prefill 分块，约 15 分钟，H20 上 DeepGEMM 的 JIT 也要几分钟。watchdog 超时设得太短会把还在编译的进程杀掉，--watchdog-timeout 至少给 1200 秒。
+> 💡 **踩过的坑**：**首次启动当成了卡死**。KT 路径首次启动要编译 kernel、标定 prefill 分块，约 15 分钟，H20 上 DeepGEMM 的 JIT 也要几分钟。watchdog 超时设得太短会把还在编译的进程杀掉，--watchdog-timeout 至少给 1200 秒。
 
 ## 6.2 我们的看法
 
@@ -516,7 +516,7 @@ H20 有了公开实测以后，位置清楚了很多。8 卡 H20-3e 在 8K 输�
 
 接下来值得盯三件事：dev-dsv41 镜像的验证矩阵会不会加入 H20 和 SM120，SM90 和 SM120 能不能用上 V4.1 原生 KV 布局，以及 SSD Expert Pack 会不会出 V4.1 的 pack。第二件直接决定 H20 长上下文能追回多少。第三件一旦落地，128 GB 以下的台式机也能跑 V4.1，消费级部署的分档要整体往下挪一档。
 
-# 第 7 章 · 实验：先算账，再起服务，再压测
+# 第 7 章 实验：先算账，再起服务，再压测
 
 ## 7.1 不开 GPU 先算账
 
@@ -532,7 +532,7 @@ python3 plan.py --gpu rtx5070ti --n 2 --host-mem 512 --mem-bw 410
 python3 -m unittest test_plan.py -v                     # 21 个用例
 ```
 
-第一条的输出里，Engram 留显存时每卡 KV 约 20.7 GB、约 1200 万 token，Engram 放主机时约 46.1 GB。两张 B200 值得对比着看：显存合计 360 GB 比骨干大，但 Engram 再进显存后每卡 KV 不到 5 GB，plan.py 会把它归到 Engram 放主机的第 2 档。
+第一条的输出里，Engram 留显存时每卡 KV 约 20.7 GB、约 12M token，Engram 放主机时约 46.1 GB。两张 B200 值得对比着看：显存合计 360 GB 比骨干大，但 Engram 再进显存后每卡 KV 不到 5 GB，plan.py 会把它归到 Engram 放主机的第 2 档。
 
 ## 7.2 起服务，核对日志
 
@@ -566,7 +566,7 @@ PORT=30000 OUT=results ./bench_h20.sh
 
 压测结果和 4.7 节的表对照着看。H20-3e 8K c8 的总吞吐达到实测 984 的六成以上算正常。低于四成先查两处：日志里 MoE runner 和 FP8 GEMM 是不是退回了 Triton，DSpark 的接受长度是不是掉到 3 以下。接受长度低，先换成代码或数学类 prompt 再测一次，排除负载本身的影响。
 
-# 第 8 章 · 上线前核对
+# 第 8 章：上线前核对
 
 > 📌 **上线前逐条核对**
 > - 用 plan.py 或按 2.1 节算过这台机器的显存和主机内存，确认落在路线图的哪一档

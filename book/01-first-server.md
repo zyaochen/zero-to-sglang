@@ -8,19 +8,19 @@
 >
 > **代码**：[zero-to-sglang/01-first-server](../01-first-server)。预测和日志解析脚本在 CPU 上就能跑，起服务和冒烟测试要 GPU。基线是主干 8fabf5e 和 v0.5.22，数字核对于 2026 年 10 月 28 日。
 
-# 导读 · 结论先行
+# 导读：结论先行
 
-1. **启动日志是一份显存账单，先预测再启动。**日志里的 KV 池大小由一条确定的公式算出：显存档位决定 chunked prefill 和 CUDA Graph 的规模，规模决定预留，预留决定 mem_fraction_static，再从加载权重后的空闲显存里扣掉预留，剩下的全给 KV。H100 跑 Qwen3-8B，公式预测约 36.7 万 token，构造日志里是 36.5 万[[1]](https://github.com/sgl-project/sglang)。
-2. **8 个阶段，每个阶段都在日志里留一行。**解析参数、拉起子进程、加载权重、建 KV 池、捕获 CUDA Graph、打印调度上限、HTTP 监听、预热通过。卡在哪一步，就去查那一步的日志。
+1. **启动日志是一份显存账单，先预测再启动**。日志里的 KV 池大小由一条确定的公式算出：显存档位决定 chunked prefill 和 CUDA Graph 的规模，规模决定预留，预留决定 mem_fraction_static，再从加载权重后的空闲显存里扣掉预留，剩下的全给 KV。H100 跑 Qwen3-8B，公式预测约 367k token，构造日志里是 36.5 万[[1]](https://github.com/sgl-project/sglang)。
+2. **8 个阶段，每个阶段都在日志里留一行**。解析参数、拉起子进程、加载权重、建 KV 池、捕获 CUDA Graph、打印调度上限、HTTP 监听、预热通过。卡在哪一步，就去查那一步的日志。
 3. **/ready 和 /health 是两种语义。**/ready 只读状态位，/health 会真的生成 1 个 token，20 秒内收不到 Scheduler 的回包就返回 503，同时把状态位置为 UnHealthy，连带 /ready 也变成 503。探针配错，最常见的后果是服务在大流量下被反复重启[[2]](https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/)。
-4. **采样参数默认取模型自带的 generation_config.json。**客户端不传 temperature 时，服务端用的是模型推荐值，不一定是 1.0。跨引擎对比时，两边不显式对齐采样参数，结果就不可比[[3]](https://docs.sglang.io/docs/advanced_features/server_arguments)。
-5. **原生 /generate 的流式输出默认每条返回累计文本。**OpenAI 接口返回增量 delta，原生接口返回从头到当前的全文。客户端照搬 OpenAI 的拼接逻辑会得到重复文本。
+4. **采样参数默认取模型自带的 generation_config.json**。客户端不传 temperature 时，服务端用的是模型推荐值，不一定是 1.0。跨引擎对比时，两边不显式对齐采样参数，结果就不可比[[3]](https://docs.sglang.io/docs/advanced_features/server_arguments)。
+5. **原生 /generate 的流式输出默认每条返回累计文本**。OpenAI 接口返回增量 delta，原生接口返回从头到当前的全文。客户端照搬 OpenAI 的拼接逻辑会得到重复文本。
 
 ![一次启动走过八个阶段，每个阶段都在日志里留一行](assets/01-first-server/fig-01.svg)
 
 **📎 与系列其他文档的分工**：本篇只讲单卡单实例：装好、起服务、发出第一条请求、读懂启动日志。多卡部署留给 [SGL-11｜原理｜并行：TP、DP Attention、EP 怎么组合](./11-parallelism.md)，账本的完整推导留给 [SGL-02｜上手｜推理账本：显存、KV 与 Roofline](./02-ledger.md)，压测方法留给 [SGL-03｜上手｜指标与压测：TTFT、TPOT、ITL 与 goodput](./03-bench.md)，请求在三个进程之间的完整路径留给 [SGL-04｜原理｜请求旅程：从 HTTP 到流式返回](./04-request-path.md)。
 
-# 第 1 章 · 问题：服务起来了，然后呢
+# 第 1 章 问题：服务起来了，然后呢
 
 按官方快速上手，一条命令就能把服务拉起来[[4]](https://docs.sglang.io/docs/get-started/quickstart)。麻烦在后面：KV 池为什么只有这么多 token，并发上不去是显存不够还是参数没调，模型输出为什么和本地 transformers 不一样，Kubernetes 为什么把刚起来的 Pod 杀掉。这些问题的答案都在启动日志里，只是大多数人只看最后一行 fired up。
 
@@ -42,7 +42,7 @@
 | 同一个 prompt 和本地推理结果不同 | 服务端用了模型推荐的采样参数 | 5.2 默认值 |
 | 流式文本重复 | 原生接口默认返回累计文本 | 4.3 发请求 |
 
-# 第 2 章 · 原理：启动链路与显存方程
+# 第 2 章 原理：启动链路与显存方程
 
 ## 2.1 三个进程，八个阶段
 
@@ -54,7 +54,7 @@ SGLang Runtime 启动后是三类进程：主进程跑 FastAPI 和 TokenizerMana
 
 下面的公式逐行对应 [memory_hook.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/memory_hook.py) 的 handle_gpu_memory_settings 和 [kv_cache_configurator.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/kv_cache_configurator.py) 的 \_profile_available_bytes。只在没有手动传 --mem-fraction-static 时生效。
 
-**第一步，按显存档位定规模。**G 是 GPU 总显存。G 小于 20 GB 时 chunked_prefill_size 取 2048、decode Graph 最大 batch 取 8。小于 35 GB 取 4096 和 48。小于 60 GB 取 4096 和 32。小于 160 GB 取 8192 和 256。更大取 16384 和 512。TP 大于等于 4 时 batch 上限会再放大。
+**第一步，按显存档位定规模**。G 是 GPU 总显存。G 小于 20 GB 时 chunked_prefill_size 取 2048、decode Graph 最大 batch 取 8。小于 35 GB 取 4096 和 48。小于 60 GB 取 4096 和 32。小于 160 GB 取 8192 和 256。更大取 16384 和 512。TP 大于等于 4 时 batch 上限会再放大。
 
 **第二步，算预留 R（单位 MB）。**
 
@@ -66,13 +66,13 @@ C 是 chunked_prefill_size，1.5 MB/token 是 prefill 激活的经验系数。R_
 
 $$f = \mathrm{round}\left(\frac{G - R}{G}, 3\right)$$
 
-**第四步，加载权重后算 KV 预算。**F${}_{0}$ 是加载权重前的空闲显存，F${}_{1}$ 是加载后的空闲显存：
+**第四步，加载权重后算 KV 预算**。F${}_{0}$ 是加载权重前的空闲显存，F${}_{1}$ 是加载后的空闲显存：
 
 $$B_{KV} = F_1 - F_0\times(1 - f)$$
 
 F${}_{0}$×(1−f) 是留给激活、CUDA Graph、NCCL 缓冲和碎片的余量。权重已经在 F${}_{1}$ 里扣过，所以 f 管的是静态部分（权重加 KV）占加载前空闲显存的比例。它和 KV 占总显存的比例是两回事，把它当成 KV 占总显存的比例，是调这个参数最常见的错误。
 
-**第五步，换算成 token 数。**非 MLA 模型每 token 每卡的 KV 字节数是：
+**第五步，换算成 token 数**。非 MLA 模型每 token 每卡的 KV 字节数是：
 
 $$b_{tok} = 2\times L\times \frac{H_{kv}}{tp}\times d_{head}\times s$$
 
@@ -80,7 +80,7 @@ L 是层数，H${}_{kv}$ 是 KV 头数，s 是元素字节数（BF16 为 2）。
 
 ![H100 80GB 跑 Qwen3-8B：KV 池拿到约 50 GiB](assets/01-first-server/fig-02.svg)
 
-**第六步，最大并发请求数。**没有手动指定时取 max_total_num_tokens ÷ context_len × 512，夹在 2048 和 4096 之间，且不超过 token 数的一半。所以日志里的 max_running_requests 几乎总是 2048 或 4096，它只是请求槽位上限。真正限制并发的是 KV 池：Qwen3-8B 的 context_len 是 40960，36.7 万 token 只够 9 条满长请求同时在跑。
+**第六步，最大并发请求数**。没有手动指定时取 max_total_num_tokens ÷ context_len × 512，夹在 2048 和 4096 之间，且不超过 token 数的一半。所以日志里的 max_running_requests 几乎总是 2048 或 4096，它只是请求槽位上限。真正限制并发的是 KV 池：Qwen3-8B 的 context_len 是 40960，367k token 只够 9 条满长请求同时在跑。
 
 | 模型 / GPU | chunk | decode max_bs | f | KV token 数 | 满长请求数 |
 |-|-|-|-|-|-|
@@ -122,7 +122,7 @@ KV 能装多少，两边的启动日志里都有。vLLM 打印 KV cache size 和
 
 ![同样是起一个服务，两边对显存和健康的定义不同](assets/01-first-server/fig-03.svg)
 
-# 第 3 章 · 源码走读：从 sglang serve 到 fired up
+# 第 3 章 源码走读：从 sglang serve 到 fired up
 
 下面按调用顺序列出文件和函数。正文不写行号，读源码时用函数名 grep。先看 mini-sglang 的 [launch.py](https://github.com/sgl-project/mini-sglang/blob/main/python/minisgl/server/launch.py)，117 行就能看完整个拓扑：每个 TP rank 起一个 Scheduler 进程，起 1 个 Detokenizer 和 N 个 Tokenizer，然后在一个 ack 队列上等 N+2 个就绪信号[[13]](https://github.com/sgl-project/mini-sglang)。主干做的是同一件事，只是多了几十种部署模式的分支。
 
@@ -164,7 +164,7 @@ uvicorn 启动时，FastAPI 的 lifespan 钩子起一个线程跑 \_wait_and_war
 
 /ready 和 /health 的差别见上图。/health 发出的请求是 input_ids=[0]、生成 1 个 token，之后每秒检查一次主进程最近收到 Detokenizer 回包的时间戳。只要回包时间晚于检查开始时间就算健康，不要求回的是这条请求，所以服务在满载时 /health 也能在一秒左右返回，不会排队。20 秒内没有任何回包才判定不健康，超时时间由环境变量 SGLANG_HEALTH_CHECK_TIMEOUT 控制。另外，SageMaker 用的 /ping 只读状态位、不检查暂停，权重同步期间仍然返回 200。
 
-# 第 4 章 · 实验：预测、启动、对账、冒烟
+# 第 4 章 实验：预测、启动、对账、冒烟
 
 ## 4.1 安装
 
@@ -337,7 +337,7 @@ Decode batch, #running-req: 300, #token: 310000, token usage: 0.85, cuda graph: 
 
 [parse_startup_log.py](../01-first-server/parse_startup_log.py) 也会统计运行期这两类日志：构造日志里 4 个 prefill 批次的缓存命中率是 81.2%，token usage 峰值 0.85，有 1 条 decode 没走 CUDA Graph，排队峰值 12。这几个数是 SGL-17 调参时的基线。
 
-# 第 5 章 · 调过的参数和踩过的坑
+# 第 5 章：调过的参数和踩过的坑
 
 ## 5.1 第一次部署会碰到的参数
 
@@ -389,7 +389,7 @@ livenessProbe:           # 真的生成 1 个 token，能发现 Scheduler 卡死
 
 启动日志里的数字，是这套系统对这台机器做的第一次承诺。我们回头看上线后碰到的显存问题，追根溯源都是第一次部署时没对账：不知道 KV 池为什么是这个大小，就只能靠试错改 mem_fraction_static，每次改完都要等十几分钟重启。后来我们花半小时把 2.2 节的公式和自己的日志对上，省下的时间远不止半小时。
 
-# 第 6 章 · 上线核对和下一步
+# 第 6 章：上线核对和下一步
 
 > 📌 **上线前逐条核对**
 > - 记录了 sglang 版本号和镜像标签，生产环境不用 latest

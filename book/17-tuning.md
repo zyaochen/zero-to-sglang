@@ -16,13 +16,13 @@
 >
 > **代码**：[zero-to-sglang/17-tuning](../17-tuning)。parse_log.py 解析服务日志的全部字段，按 24 种诊断码给出建议参数。tune_sim.py 调参前先算账，覆盖默认值、frac 换 KV、准入方向、chunk 时间线和掉回 eager 的代价。另有调参记录模板、两份夹具日志和 83 个测试用例。只用标准库，行号按主干 8fabf5e 核对。
 
-# 导读 · 结论先行
+# 导读：结论先行
 
-1. **显存先定：frac 决定 KV 池多大，启动余量是验收标准。**mem_fraction_static 不给时按 nvidia-smi 显存分档自动算，H100 预留 13.6 GB，其中 12 GB 是按 chunk 8192 估的激活。对 8B 模型这个预留偏多，启动日志里 available_gpu_mem 落在 12 GB 左右；往上调到余量 5 到 8 GB，KV 能多拿一成。
-2. **准入其次：调度器按 max_tokens 给在跑请求留空间。**每条在跑请求按 min（剩余 max_tokens，4096）× new_token_ratio 预留，ratio 从 0.7 × conservativeness 开始，每步衰减，retract 后被拉回。客户端 max_tokens 写得远大于实际输出时，留出来的空间一直空着，usage 上不去，队列里的请求却进不来。
-3. **图上限最后：按准入放开以后的 running 取。**decode 的 batch 超过 --cuda-graph-max-bs-decode 就走 eager。8B 单卡大 batch 时前向比 CPU 发射长得多，eager 几乎不吃亏；小模型、大 TP、慢 CPU 才明显。准入一放开 running 就涨，所以图上限要在准入调完的日志上取。
-4. **chunk、mixed、max_running 看尾延迟。**chunk 小了 ITL 尾巴短、KV 还多一点；mixed 不开时一条长 prompt 能让 decode 停一秒半。max_running_requests 默认就是 2048 到 4096 的并发上限，真正卡并发的是 KV 池和准入，只有要压 ITL 时才往小了封。
-5. **一次只改一类，每轮重新读日志。**上一轮的改动会改变下一轮的日志：frac 改了 usage 的分母，准入改了 running，running 改了图够不够。所以每轮都在新日志上重算建议值，配一份固定的压测和一张调参记录表。
+1. **显存先定：frac 决定 KV 池多大，启动余量是验收标准**。mem_fraction_static 不给时按 nvidia-smi 显存分档自动算，H100 预留 13.6 GB，其中 12 GB 是按 chunk 8192 估的激活。对 8B 模型这个预留偏多，启动日志里 available_gpu_mem 落在 12 GB 左右；往上调到余量 5 到 8 GB，KV 能多拿一成。
+2. **准入其次：调度器按 max_tokens 给在跑请求留空间**。每条在跑请求按 min（剩余 max_tokens，4096）× new_token_ratio 预留，ratio 从 0.7 × conservativeness 开始，每步衰减，retract 后被拉回。客户端 max_tokens 写得远大于实际输出时，留出来的空间一直空着，usage 上不去，队列里的请求却进不来。
+3. **图上限最后：按准入放开以后的 running 取**。decode 的 batch 超过 --cuda-graph-max-bs-decode 就走 eager。8B 单卡大 batch 时前向比 CPU 发射长得多，eager 几乎不吃亏；小模型、大 TP、慢 CPU 才明显。准入一放开 running 就涨，所以图上限要在准入调完的日志上取。
+4. **chunk、mixed、max_running 看尾延迟**。chunk 小了 ITL 尾巴短、KV 还多一点；mixed 不开时一条长 prompt 能让 decode 停一秒半。max_running_requests 默认就是 2048 到 4096 的并发上限，真正卡并发的是 KV 池和准入，只有要压 ITL 时才往小了封。
+5. **一次只改一类，每轮重新读日志**。上一轮的改动会改变下一轮的日志：frac 改了 usage 的分母，准入改了 running，running 改了图够不够。所以每轮都在新日志上重算建议值，配一份固定的压测和一张调参记录表。
 
 ![从日志倒推配置：读一段稳态日志，按「显存 → 准入 → 图」的顺序一次改一类参数](assets/17-tuning/fig-01.svg)
 
@@ -30,7 +30,7 @@
 
 **📎 与系列其他文档的分工**：显存账本怎么算，见 [SGL-02｜上手｜推理账本：显存、KV 与 Roofline](./02-ledger.md)。TTFT、ITL 和吞吐怎么测，见 [SGL-03｜上手｜指标与压测：TTFT、TPOT、ITL 与 goodput](./03-bench.md)。调度器的准入和 retract，见 [SGL-05｜原理｜调度器：waiting、running 与 KV 预算](./05-scheduler.md)。chunked prefill 和 mixed chunk，见 [SGL-06｜原理｜Chunked prefill：切块大小、mixed chunk 与 TTFT / ITL 的取舍](./06-chunked-prefill.md)。KV 池怎么定尺寸，见 [SGL-07｜原理｜内存池与页表：req_to_token、token_to_kv 与 page size](./07-memory-pool.md)。overlap 调度和 CUDA Graph，见 [SGL-09｜原理｜Overlap 调度与 CUDA Graph：把 CPU 开销藏到 GPU 后面](./09-overlap-cudagraph.md)。多卡和 DP 下参数的变化，见 [SGL-11｜原理｜并行：TP、DP Attention、EP 怎么组合](./11-parallelism.md)。这一篇把这些篇里的参数表串成一套顺序。
 
-# 第 1 章 · 问题：参数多，日志里的信号却很少
+# 第 1 章 问题：参数多，日志里的信号却很少
 
 线上常见的情形：
 
@@ -60,7 +60,7 @@
 | 日志里每个字段是什么意思，对应哪个指标 | 2.8、4.1 |
 | 一轮完整的调参怎么做、怎么记 | 4.6、4.7 |
 
-# 第 2 章 · 原理：显存、准入、图，三笔账各记在哪
+# 第 2 章 原理：显存、准入、图，三笔账各记在哪
 
 ## 2.1 mem_fraction_static 的自动值：按显存分档算出来的
 
@@ -223,7 +223,7 @@ vLLM 近来加了 --performance-mode，取 balanced、interactivity 或 throughp
 
 ![参数名能对上，口径要逐项核](assets/17-tuning/fig-04.svg)
 
-# 第 3 章 · 源码走读：从启动到每一步调度的 18 个落脚点
+# 第 3 章 源码走读：从启动到每一步调度的 18 个落脚点
 
 前 7 个按启动顺序排：显存分档、预留、图的预算、KV 池的 slack、max_running、启动行、图的 bs 列表。中间 8 个按一轮调度排：准入预留、新请求的门槛、策略回退、ratio 的衰减和复位、retract、mixed chunk。最后 3 个是日志、usage 的口径和压测工具的默认值。行号都对应主干 8fabf5e。
 
@@ -252,7 +252,7 @@ vLLM 近来加了 --performance-mode，取 balanced、interactivity 或 throughp
 
 改 conservativeness 和 max_tokens 之前，先在 8、10、12 三处确认改的是哪一项。指标的定义在 [metrics_collector.py:365](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/observability/metrics_collector.py#L365) 一带，retract 的计数在 :559 和 :564，延迟直方图在 :838（排队）、:2041（TTFT）和 :2051（ITL）。
 
-# 第 4 章 · 实验：用配套脚本从日志倒推一组参数
+# 第 4 章 实验：用配套脚本从日志倒推一组参数
 
 配套目录有两个脚本。parse_log.py 读服务日志，tune_sim.py 在改参数之前算账。parse_log 的解析规则按 8fabf5e 的日志格式写：启动行、server_args 字典、decode 图的 bs 列表、Prefill 和 Decode batch 的全部字段、retract、OOM、reduced 和 Capping 警告，诊断阈值来自官方调参文档[[1]](https://docs.sglang.io/docs/advanced_features/hyperparameter_tuning)和源码里的常量。
 
@@ -568,7 +568,7 @@ python3 -m sglang.launch_server --model-path Qwen/Qwen3-8B --enable-metrics \
 
 不加 --disable-ignore-eos，前面的准入诊断都会失真。第三处是日志和指标的口径：sglang:token_usage 和 Decode batch 行的 token usage 是同一个数，都按 decode_log_interval 刷新[[9]](https://docs.sglang.io/docs/references/production_metrics)，面板上的 usage 曲线和 parse_log 的分位数对不上时，先看两边取的时间段是否一致。
 
-# 第 5 章 · 调过的参数和踩过的坑
+# 第 5 章：调过的参数和踩过的坑
 
 ## 5.1 动过的参数
 
@@ -593,31 +593,31 @@ python3 -m sglang.launch_server --model-path Qwen/Qwen3-8B --enable-metrics \
 
 ## 5.2 踩过的坑
 
-> 💡 **踩过的坑**：**我们曾用 bench_serving 的默认参数测准入。**默认 ignore_eos 开着，每条请求都吐满 output_len，准入估算的 ratio 恒为 1，conservativeness 改多少都只影响一个很快衰减掉的初值。后来测早停负载时加了 --disable-ignore-eos，并且让请求里的 max_tokens 和实际输出长度分开，否则压出来的结论和线上相反。
+> 💡 **踩过的坑**：**我们曾用 bench_serving 的默认参数测准入**。默认 ignore_eos 开着，每条请求都吐满 output_len，准入估算的 ratio 恒为 1，conservativeness 改多少都只影响一个很快衰减掉的初值。后来测早停负载时加了 --disable-ignore-eos，并且让请求里的 max_tokens 和实际输出长度分开，否则压出来的结论和线上相反。
 
-> 💡 **踩过的坑**：**把 frac 一次推到 0.93。**短 prompt 的压测可能一直不出事，一条带 input logprob 的长 prompt 进来，一块 fp32 logits 就是 1.24 GB，Prefill out of memory。现在从余量 8 GB 的那一档起步，每次 +0.01，压测里一定混进业务里最长的 prompt 和带 logprob 的请求。
+> 💡 **踩过的坑**：**把 frac 一次推到 0.93**。短 prompt 的压测可能一直不出事，一条带 input logprob 的长 prompt 进来，一块 fp32 logits 就是 1.24 GB，Prefill out of memory。现在从余量 8 GB 的那一档起步，每次 +0.01，压测里一定混进业务里最长的 prompt 和带 logprob 的请求。
 
-> 💡 **踩过的坑**：**手动写了 frac，又把 chunk 和图上限调大。**手动 frac 跳过了整套预留计算，chunk 16384 的激活和 512 的图都要从 slack 里出，启动时不报错，跑起来 OOM。后来调大 chunk 或图上限的同时把 frac 往下让，或者干脆不写 frac 让它重算。
+> 💡 **踩过的坑**：**手动写了 frac，又把 chunk 和图上限调大**。手动 frac 跳过了整套预留计算，chunk 16384 的激活和 512 的图都要从 slack 里出，启动时不报错，跑起来 OOM。后来调大 chunk 或图上限的同时把 frac 往下让，或者干脆不写 frac 让它重算。
 
-> 💡 **踩过的坑**：**看到 usage 0.7 就以为 KV 够用、问题在别处。**usage 低且队列长，恰恰说明准入在卡：在跑请求按 min（max_tokens，4096）× ratio 预留的空间没被用上。现在先看客户端的 max_tokens 是不是远大于实际输出，再决定改 conservativeness 还是改客户端。
+> 💡 **踩过的坑**：**看到 usage 0.7 就以为 KV 够用、问题在别处**。usage 低且队列长，恰恰说明准入在卡：在跑请求按 min（max_tokens，4096）× ratio 预留的空间没被用上。现在先看客户端的 max_tokens 是不是远大于实际输出，再决定改 conservativeness 还是改客户端。
 
-> 💡 **踩过的坑**：**以为不写 max_tokens 就没有预留。**Chat 接口不写时变成上下文长度减输入，准入按 4096 截断，结果和写 4096 一样。反过来，Completions 接口不写默认 16、/generate 默认 128，回答只有半句时先查这里。
+> 💡 **踩过的坑**：**以为不写 max_tokens 就没有预留**。Chat 接口不写时变成上下文长度减输入，准入按 4096 截断，结果和写 4096 一样。反过来，Completions 接口不写默认 16、/generate 默认 128，回答只有半句时先查这里。
 
-> 💡 **踩过的坑**：**retract 频繁时我们还在继续调低 conservativeness。**长输出负载下 ratio 压低会让调度器多收请求，decode 中途池子满，退回的请求要重算 prefill，TTFT 尾巴变长。现在看日志里 KV cache pool is full 的频率，一分钟超过一次就往 1.3 调。
+> 💡 **踩过的坑**：**retract 频繁时我们还在继续调低 conservativeness**。长输出负载下 ratio 压低会让调度器多收请求，decode 中途池子满，退回的请求要重算 prefill，TTFT 尾巴变长。现在看日志里 KV cache pool is full 的频率，一分钟超过一次就往 1.3 调。
 
-> 💡 **踩过的坑**：**开了 DP attention 还按 1.0 去理解 conservativeness。**DP attention 下服务端自动乘 0.3，写 1.0 实际生效的是 0.3，再写 0.3 就成了 0.09。现在看 retract 行里 ratio 的前后值，确认实际生效的初值。
+> 💡 **踩过的坑**：**开了 DP attention 还按 1.0 去理解 conservativeness**。DP attention 下服务端自动乘 0.3，写 1.0 实际生效的是 0.3，再写 0.3 就成了 0.09。现在看 retract 行里 ratio 的前后值，确认实际生效的初值。
 
-> 💡 **踩过的坑**：**按第 0 轮日志定图上限。**准入放开以后 running 会涨，第 0 轮 p90 311 给 320，第 2 轮 running 中位数已经到了 364，320 又不够。后来图上限放到最后一轮，在准入调完的日志上取。
+> 💡 **踩过的坑**：**按第 0 轮日志定图上限**。准入放开以后 running 会涨，第 0 轮 p90 311 给 320，第 2 轮 running 中位数已经到了 364，320 又不够。后来图上限放到最后一轮，在准入调完的日志上取。
 
-> 💡 **踩过的坑**：**看见 cuda graph: False 就调图上限。**8B 单卡大 batch 时 GPU 前向远长于 CPU 发射，overlap 把 eager 的发射盖住了，调了也看不出吞吐变化。现在先算 eager 发射和前向谁长，这个参数的主场是小模型、大 TP、慢 CPU。
+> 💡 **踩过的坑**：**看见 cuda graph: False 就调图上限**。8B 单卡大 batch 时 GPU 前向远长于 CPU 发射，overlap 把 eager 的发射盖住了，调了也看不出吞吐变化。现在先算 eager 发射和前向谁长，这个参数的主场是小模型、大 TP、慢 CPU。
 
-> 💡 **踩过的坑**：**指望把 chunk 调小来消除长 prompt 的卡顿。**mixed 不开时各块背靠背跑，decode 停一整条 prompt 的 prefill 时间，chunk 只改块数。要压 ITL 最大值，最后开了 --enable-mixed-chunk，再用 chunk 控制每块多重。
+> 💡 **踩过的坑**：**指望把 chunk 调小来消除长 prompt 的卡顿**。mixed 不开时各块背靠背跑，decode 停一整条 prompt 的 prefill 时间，chunk 只改块数。要压 ITL 最大值，最后开了 --enable-mixed-chunk，再用 chunk 控制每块多重。
 
-> 💡 **踩过的坑**：**开了 lpm 等前缀命中变好。**队列超过 128 条时 lpm 退回 FCFS，而队列短的时候排序本来就没什么用。前缀复用多的服务，单副本靠 radix cache 本身，多副本靠路由层的 cache-aware 调度。
+> 💡 **踩过的坑**：**开了 lpm 等前缀命中变好**。队列超过 128 条时 lpm 退回 FCFS，而队列短的时候排序本来就没什么用。前缀复用多的服务，单副本靠 radix cache 本身，多副本靠路由层的 cache-aware 调度。
 
-> 💡 **踩过的坑**：**一次改了三个参数。**frac 改了 usage 的分母，准入改了 running，running 改了图够不够，三个一起改以后吞吐变了也说不清是谁的功劳，出了 OOM 也不知道退哪个。现在一轮只改一类，用同一份压测，在调参记录里留一行。
+> 💡 **踩过的坑**：**一次改了三个参数**。frac 改了 usage 的分母，准入改了 running，running 改了图够不够，三个一起改以后吞吐变了也说不清是谁的功劳，出了 OOM 也不知道退哪个。现在一轮只改一类，用同一份压测，在调参记录里留一行。
 
-> 💡 **踩过的坑**：**把 max_running_requests 写成 8192 图个保险。**它几乎从来不是并发的瓶颈，却决定 req_to_token 表的大小，长上下文下写大了直接吃掉一两 GB 的 slack。现在没有压 ITL 的需求就不写。
+> 💡 **踩过的坑**：**把 max_running_requests 写成 8192 图个保险**。它几乎从来不是并发的瓶颈，却决定 req_to_token 表的大小，长上下文下写大了直接吃掉一两 GB 的 slack。现在没有压 ITL 的需求就不写。
 
 ## 5.3 我们的看法
 
@@ -627,7 +627,7 @@ python3 -m sglang.launch_server --model-path Qwen/Qwen3-8B --enable-metrics \
 
 最后是尾延迟。这一篇的大部分改动是为了吞吐，可吞吐涨了，排队短了，ITL 却因为 batch 变大而变长，retract 也多了一点。Dean 和 Barroso 讲过，服务规模一大，用户感受到的是尾部，平均值说明不了什么[[15]](https://research.google/pubs/the-tail-at-scale/)；推理服务的尾部来自长 prompt 插队、retract 重算、eager 步和偶发的大 batch。所以调参记录里一定要有 TTFT 和 ITL 的 p99，每一轮的结论同时写吞吐涨了多少、尾巴变了多少，两者一起看才知道这一轮该不该留。
 
-# 第 6 章 · 上线核对和下一步
+# 第 6 章：上线核对和下一步
 
 > 📌 **上线前逐条核对**
 > - 启动行里的 available_gpu_mem 落在 5 到 8 GB；frac 是从自动值按 +0.01 步进推上来的，压测里混了业务最长的 prompt 和带 logprob 的请求，没有 OOM
