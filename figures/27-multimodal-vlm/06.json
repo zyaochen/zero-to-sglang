@@ -1,0 +1,17 @@
+{
+  "type": "bars",
+  "title": "三类视觉业务里内容哈希比纯 URL 缓存再提 27 到 34 个百分点",
+  "subtitle": "120K KV 池（page_size=16）下三种缓存模式的视觉 token 命中率对比（%）",
+  "source": "来源：27-multimodal-vlm/sim_vlm_radix.py --scenario workload",
+  "unit": "%",
+  "series": [
+    {"name": "无缓存", "tone": "base"},
+    {"name": "纯 URL 缓存", "tone": "contrast"},
+    {"name": "Radix 内容哈希", "tone": "main"}
+  ],
+  "rows": [
+    {"label": "多轮看图追问", "values": [0.0, 46.0, 80.0]},
+    {"label": "多图锚点对比", "values": [0.0, 24.9, 58.0]},
+    {"label": "视频关键帧滑窗", "values": [0.0, 37.2, 65.1]}
+  ]
+}

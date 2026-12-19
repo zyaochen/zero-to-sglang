@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 422" width="1200" height="422">
+<rect x="0" y="0" width="1200" height="422" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">单步限 2 张图把混合分块下的解码 ITL P99 压低 65%</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">6 张 1280×720 图进队列时，不分块会堵死并发解码 242 ms；拆成 3 步每步 2 图后 P99 降至 84.3 ms</text>
+<rect x="40" y="129" width="14" height="14" rx="3" fill="#E4FAE1" stroke="#8EE085" stroke-width="1.5"/>
+<text x="62" y="141" font-size="13" fill="#646A73">并发平滑分块（推荐）</text>
+<rect x="231.8" y="129" width="14" height="14" rx="3" fill="#FFF1E0" stroke="#FFBA6B" stroke-width="1.5"/>
+<text x="253.8" y="141" font-size="13" fill="#646A73">大块 ViT 突发</text>
+<rect x="370.6" y="129" width="14" height="14" rx="3" fill="#FEF1F1" stroke="#F98E8B" stroke-width="1.5"/>
+<text x="392.6" y="141" font-size="13" fill="#646A73">严重卡顿解码的突发步</text>
+<line x1="478.5" y1="186" x2="478.5" y2="322" stroke="#34C724" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="478.5" y="180" font-size="12" fill="#2EA121" font-weight="bold" text-anchor="middle">4096/2图 ITL P99 84.3ms</text>
+<line x1="1026.9" y1="186" x2="1026.9" y2="322" stroke="#F54A45" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="1026.9" y="180" font-size="12" fill="#D83931" font-weight="bold" text-anchor="middle">不分块 ITL P99 242.2ms</text>
+<text x="173" y="214" font-size="14" fill="#1F2329" text-anchor="end">不分块（-1）</text>
+<rect x="188" y="192" width="60.5" height="34" rx="6" fill="#F5F6F7" stroke="#DEE0E3" stroke-width="1.5" data-role="span"/>
+<text x="218.2" y="213.5" font-size="13" fill="#646A73" text-anchor="middle">Decode</text>
+<rect x="250.5" y="192" width="400.6" height="34" rx="6" fill="#FEF1F1" stroke="#F54A45" stroke-width="2" data-role="span"/>
+<text x="450.8" y="213.5" font-size="13" fill="#D83931" text-anchor="middle">8 图 ViT 原子突发</text>
+<rect x="653.1" y="192" width="372.8" height="34" rx="6" fill="#FEF1F1" stroke="#F98E8B" stroke-width="1.5" data-role="span"/>
+<text x="839.5" y="213.5" font-size="13" fill="#D83931" text-anchor="middle">整批 Prefill（堵死解码）</text>
+<text x="173" y="258" font-size="14" fill="#1F2329" text-anchor="end">Chunk 8192 / 4图</text>
+<rect x="188" y="236" width="60.5" height="34" rx="6" fill="#F5F6F7" stroke="#DEE0E3" stroke-width="1.5" data-role="span"/>
+<text x="218.2" y="257.5" font-size="13" fill="#646A73" text-anchor="middle">D</text>
+<rect x="250.5" y="236" width="199.3" height="34" rx="6" fill="#FFF1E0" stroke="#FFBA6B" stroke-width="1.5" data-role="span"/>
+<text x="350.1" y="257.5" font-size="13" fill="#D46B08" text-anchor="middle">ViT 4图</text>
+<rect x="451.8" y="236" width="254.8" height="34" rx="6" fill="#E1EAFF" stroke="#82A7FC" stroke-width="1.5" data-role="span"/>
+<text x="579.2" y="257.5" font-size="13" fill="#245BDB" text-anchor="middle">Chunk 1 + D</text>
+<rect x="708.6" y="236" width="258.3" height="34" rx="6" fill="#FFF1E0" stroke="#FFBA6B" stroke-width="1.5" data-role="span"/>
+<text x="837.8" y="257.5" font-size="13" fill="#D46B08" text-anchor="middle">ViT 4图 + Chunk 2</text>
+<text x="173" y="302" font-size="14" fill="#1F2329" text-anchor="end">Chunk 4096 / 2图</text>
+<rect x="188" y="280" width="234" height="34" rx="6" fill="#E4FAE1" stroke="#8EE085" stroke-width="1.5" data-role="span"/>
+<text x="305" y="301.5" font-size="13" fill="#2EA121" text-anchor="middle">2图 + C1 + D</text>
+<rect x="424" y="280" width="275.7" height="34" rx="6" fill="#E4FAE1" stroke="#8EE085" stroke-width="1.5" data-role="span"/>
+<text x="561.8" y="301.5" font-size="13" fill="#2EA121" text-anchor="middle">2图 + C2 + D</text>
+<rect x="701.7" y="280" width="275.7" height="34" rx="6" fill="#E4FAE1" stroke="#8EE085" stroke-width="1.5" data-role="span"/>
+<text x="839.5" y="301.5" font-size="13" fill="#2EA121" text-anchor="middle">2图 + C3 + D</text>
+<polyline points="187,332 1107.4,332" fill="none" stroke="#8F959E" stroke-width="1.5"/>
+<polygon points="1107.4,326 1117.4,332 1107.4,338" fill="#8F959E"/>
+<line x1="187" y1="328" x2="187" y2="332" stroke="#8F959E" stroke-width="1.5"/>
+<text x="187" y="352" font-size="12" fill="#646A73" text-anchor="middle">0</text>
+<line x1="360.5" y1="328" x2="360.5" y2="332" stroke="#8F959E" stroke-width="1.5"/>
+<text x="360.5" y="352" font-size="12" fill="#646A73" text-anchor="middle">50</text>
+<line x1="534.1" y1="328" x2="534.1" y2="332" stroke="#8F959E" stroke-width="1.5"/>
+<text x="534.1" y="352" font-size="12" fill="#646A73" text-anchor="middle">100</text>
+<line x1="707.6" y1="328" x2="707.6" y2="332" stroke="#8F959E" stroke-width="1.5"/>
+<text x="707.6" y="352" font-size="12" fill="#646A73" text-anchor="middle">150</text>
+<line x1="881.2" y1="328" x2="881.2" y2="332" stroke="#8F959E" stroke-width="1.5"/>
+<text x="881.2" y="352" font-size="12" fill="#646A73" text-anchor="middle">200</text>
+<line x1="1054.7" y1="328" x2="1054.7" y2="332" stroke="#8F959E" stroke-width="1.5"/>
+<text x="1054.7" y="352" font-size="12" fill="#646A73" text-anchor="middle">250</text>
+<text x="1125.4" y="336.5" font-size="12" fill="#646A73">ms</text>
+<text x="40" y="398" font-size="12" fill="#646A73" data-role="source">来源：27-multimodal-vlm/sim_vlm_radix.py --scenario chunk</text>
+</svg>

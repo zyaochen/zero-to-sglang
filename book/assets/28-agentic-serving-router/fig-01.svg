@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 420" width="1200" height="420">
+<rect x="0" y="0" width="1200" height="420" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">SGLang Router 用近似基数树和双阈值在缓存与负载间切道</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">Rust 路由层不逐请求询问 Worker，仅靠本地队列差和影子前缀树完成亚毫秒分流</text>
+<text x="144" y="162.2" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">请求入口</text>
+<text x="448" y="162.2" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">状态判定</text>
+<text x="752" y="162.2" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">路由双车道</text>
+<text x="1056" y="162.2" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">推理集群</text>
+<polyline points="252,252.2 330,252.2" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="330,246.2 340,252.2 330,258.2" fill="#8F959E"/>
+<polyline points="556,252.2 597,252.2 597,209.7 634,209.7" fill="none" stroke="#34C724" stroke-width="2"/>
+<polygon points="634,203.7 644,209.7 634,215.7" fill="#34C724"/>
+<polyline points="556,252.2 597,252.2 597,294.7 634,294.7" fill="none" stroke="#F54A45" stroke-width="2"/>
+<polygon points="634,288.7 644,294.7 634,300.7" fill="#F54A45"/>
+<polyline points="860,209.7 901,209.7 901,252.2 938,252.2" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="938,246.2 948,252.2 938,258.2" fill="#8F959E"/>
+<polyline points="860,294.7 901,294.7 901,252.2 938,252.2" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="938,246.2 948,252.2 938,258.2" fill="#8F959E"/>
+<rect x="40" y="219.7" width="208" height="65" rx="8" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" data-role="node"/>
+<text x="144" y="247.6" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">Agent 流量</text>
+<text x="144" y="267.4" font-size="12" fill="#646A73" text-anchor="middle">多轮工具调用 · 并行分支</text>
+<rect x="344" y="219.7" width="208" height="65" rx="8" fill="#E1EAFF" stroke="#3370FF" stroke-width="2" data-role="node"/>
+<text x="448" y="247.6" font-size="14" fill="#245BDB" font-weight="bold" text-anchor="middle">双阈值判断</text>
+<text x="448" y="267.4" font-size="12" fill="#646A73" text-anchor="middle">abs 差值 + rel 倍率</text>
+<rect x="648" y="177.2" width="208" height="65" rx="8" fill="#F0FBEF" stroke="#8EE085" stroke-width="1.5" data-role="node"/>
+<text x="752" y="205.1" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">近似 Radix 树</text>
+<text x="752" y="224.9" font-size="12" fill="#646A73" text-anchor="middle">均衡时走 LPM 缓存亲和</text>
+<rect x="648" y="262.2" width="208" height="65" rx="8" fill="#FFF5EB" stroke="#FFBA6B" stroke-width="1.5" data-role="node"/>
+<text x="752" y="290.1" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">最短队列切道</text>
+<text x="752" y="309.9" font-size="12" fill="#646A73" text-anchor="middle">失衡时切负载均衡泄洪</text>
+<rect x="952" y="219.7" width="208" height="65" rx="8" fill="#F0F4FF" stroke="#82A7FC" stroke-width="1.5" data-role="node"/>
+<text x="1056" y="247.6" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">8 Worker 集群</text>
+<text x="1056" y="267.4" font-size="12" fill="#646A73" text-anchor="middle">GPU Radix + Host HiCache</text>
+<text x="605" y="234.9" font-size="12" fill="#2EA121" font-weight="bold">均衡</text>
+<text x="605" y="277.4" font-size="12" fill="#D83931" font-weight="bold">失衡</text>
+<text x="40" y="396" font-size="12" fill="#646A73" data-role="source">来源：SGLang Router（sgl-router）v1.0.0 架构整理</text>
+</svg>

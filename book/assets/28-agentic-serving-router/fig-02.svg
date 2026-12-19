@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 525" width="1200" height="525">
+<rect x="0" y="0" width="1200" height="525" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">SGLang Router 集中式近似树与 vLLM llm-d EPP 打分器的取舍</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">两套多实例前缀路由架构在状态来源、一致性模型与 K8s 生态集成上的工程对照</text>
+<rect x="40" y="128" width="548" height="333" rx="12" fill="#F0F4FF" stroke="#C9CDD4" stroke-width="1.5" data-role="card"/>
+<rect x="52" y="127" width="524" height="3" rx="1.5" fill="#3370FF" data-role="colorline"/>
+<circle cx="71" cy="157" r="11" fill="#FFFFFF" stroke="#3370FF" stroke-width="2" data-role="card-id"/>
+<text x="71" y="162" font-size="13" fill="#245BDB" font-weight="bold" text-anchor="middle">①</text>
+<text x="90" y="168.5" font-size="20" fill="#245BDB" font-weight="bold" data-role="card-title">✓ SGLang Router（sgl-router）</text>
+<rect x="90" y="181" width="151" height="24" rx="12" fill="#E1EAFF" stroke="#82A7FC" stroke-width="1" data-role="pill"/>
+<text x="165.5" y="197.2" font-size="12" fill="#245BDB" text-anchor="middle" data-role="pill">零 Worker 轮询低延迟</text>
+<text x="90" y="223.6" font-size="13" fill="#646A73">Rust 单层代理 + 近似 Radix 树</text>
+<line x1="60" y1="245" x2="568" y2="245" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="279" font-size="14" fill="#646A73">缓存视图</text>
+<text x="568" y="279" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">Router 本地近似 Radix 树</text>
+<line x1="60" y1="293" x2="568" y2="293" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="317" font-size="14" fill="#646A73">切道机制</text>
+<rect x="302.8" y="302" width="265.2" height="24" rx="8" fill="#F0FBEF" stroke="#8EE085" stroke-width="1" data-role="value-chip"/>
+<text x="560" y="317" font-size="14" fill="#2EA121" font-weight="bold" text-anchor="end">双阈值（abs + rel）直接切车道</text>
+<line x1="60" y1="331" x2="568" y2="331" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="355" font-size="14" fill="#646A73">额外通信</text>
+<text x="568" y="355" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">无需 KV 事件总线即可起步</text>
+<line x1="60" y1="369" x2="568" y2="369" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="393" font-size="14" fill="#646A73">PD 分离</text>
+<text x="568" y="393" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">内置 P 池与 D 池独立路由</text>
+<line x1="60" y1="407" x2="568" y2="407" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="431" font-size="14" fill="#646A73">一致性风险</text>
+<text x="568" y="431" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">驱动 Worker 驱逐后影子树会短暂漂移</text>
+<rect x="612" y="128" width="548" height="333" rx="12" fill="#FFF5EB" stroke="#C9CDD4" stroke-width="1.5" data-role="card"/>
+<circle cx="643" cy="157" r="11" fill="#FFFFFF" stroke="#FF8800" stroke-width="2" data-role="card-id"/>
+<text x="643" y="162" font-size="13" fill="#D46B08" font-weight="bold" text-anchor="middle">②</text>
+<text x="662" y="168.5" font-size="20" fill="#D46B08" font-weight="bold" data-role="card-title">✓ vLLM + llm-d（Gateway API EPP）</text>
+<rect x="662" y="181" width="149.2" height="24" rx="12" fill="#FFF1E0" stroke="#FFBA6B" stroke-width="1" data-role="pill"/>
+<text x="736.6" y="197.2" font-size="12" fill="#D46B08" text-anchor="middle" data-role="pill">云原生多目标加权灵活</text>
+<text x="662" y="223.6" font-size="13" fill="#646A73">K8s Endpoint Picker + 插件化打分</text>
+<line x1="632" y1="245" x2="1140" y2="245" stroke="#EFF0F1" stroke-width="1"/>
+<text x="632" y="279" font-size="14" fill="#646A73">缓存视图</text>
+<text x="1140" y="279" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">KV Events 推送 + 实时指标拉取</text>
+<line x1="632" y1="293" x2="1140" y2="293" stroke="#EFF0F1" stroke-width="1"/>
+<text x="632" y="317" font-size="14" fill="#646A73">切道机制</text>
+<text x="1140" y="317" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">多插件连续加权打分（Scorer）</text>
+<line x1="632" y1="331" x2="1140" y2="331" stroke="#EFF0F1" stroke-width="1"/>
+<text x="632" y="355" font-size="14" fill="#646A73">额外通信</text>
+<text x="1140" y="355" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">依赖 ZeroMQ / NATS 同步块事件</text>
+<line x1="632" y1="369" x2="1140" y2="369" stroke="#EFF0F1" stroke-width="1"/>
+<text x="632" y="393" font-size="14" fill="#646A73">PD 分离</text>
+<text x="1140" y="393" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">EPP 编排 Prefill/Decode Pod 选路</text>
+<line x1="632" y1="407" x2="1140" y2="407" stroke="#EFF0F1" stroke-width="1"/>
+<text x="632" y="431" font-size="14" fill="#646A73">一致性优势</text>
+<rect x="901.6" y="416" width="238.4" height="24" rx="8" fill="#F0FBEF" stroke="#8EE085" stroke-width="1" data-role="value-chip"/>
+<text x="1132" y="431" font-size="14" fill="#2EA121" font-weight="bold" text-anchor="end">驱逐与换页事件可近实时反馈</text>
+<text x="40" y="501" font-size="12" fill="#646A73" data-role="source">来源：sgl-router 与 Gateway API Inference Extension / llm-d 设计对照</text>
+</svg>

@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 568" width="1200" height="568">
+<rect x="0" y="0" width="1200" height="568" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">上下文拉长到 64K 时 HiCache 热回拉比重算快 12.2 倍</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">GPU KV 池 40 GiB、PCIe Gen5 有效带宽 42 GiB/s；二次注意力让重算耗时超线性上升</text>
+<text x="40" y="140" font-size="12" fill="#646A73">恢复前缀耗时（ms）</text>
+<line x1="90.6" y1="452" x2="973.6" y2="452" stroke="#C9CDD4" stroke-width="1"/>
+<text x="80.6" y="456" font-size="12" fill="#646A73" text-anchor="end">0</text>
+<line x1="90.6" y1="392" x2="973.6" y2="392" stroke="#EFF0F1" stroke-width="1"/>
+<text x="80.6" y="396" font-size="12" fill="#646A73" text-anchor="end">250</text>
+<line x1="90.6" y1="332" x2="973.6" y2="332" stroke="#EFF0F1" stroke-width="1"/>
+<text x="80.6" y="336" font-size="12" fill="#646A73" text-anchor="end">500</text>
+<line x1="90.6" y1="272" x2="973.6" y2="272" stroke="#EFF0F1" stroke-width="1"/>
+<text x="80.6" y="276" font-size="12" fill="#646A73" text-anchor="end">750</text>
+<line x1="90.6" y1="212" x2="973.6" y2="212" stroke="#EFF0F1" stroke-width="1"/>
+<text x="80.6" y="216" font-size="12" fill="#646A73" text-anchor="end">1,000</text>
+<line x1="90.6" y1="152" x2="973.6" y2="152" stroke="#EFF0F1" stroke-width="1"/>
+<text x="80.6" y="156" font-size="12" fill="#646A73" text-anchor="end">1,250</text>
+<text x="90.6" y="474" font-size="12" fill="#646A73" text-anchor="middle">4K</text>
+<text x="311.4" y="474" font-size="12" fill="#646A73" text-anchor="middle">8K</text>
+<text x="532.1" y="474" font-size="12" fill="#646A73" text-anchor="middle">16K</text>
+<text x="752.9" y="474" font-size="12" fill="#646A73" text-anchor="middle">32K</text>
+<text x="973.6" y="474" font-size="12" fill="#646A73" text-anchor="middle">64K</text>
+<text x="532.1" y="498" font-size="12" fill="#646A73" text-anchor="middle">会话上下文长度 (tokens)</text>
+<polygon points="90.6,443.1 311.4,433 532.1,409.6 752.9,349.1 973.6,174 973.6,452 90.6,452" fill="#FEF1F1" fill-opacity="0.6"/>
+<polyline points="90.6,443.1 311.4,433 532.1,409.6 752.9,349.1 973.6,174" fill="none" stroke="#F54A45" stroke-width="2.5"/>
+<circle cx="90.6" cy="443.1" r="4" fill="#FFFFFF" stroke="#F54A45" stroke-width="2" data-role="series-point"/>
+<text x="98.6" y="433.1" font-size="12" fill="#D83931" font-weight="bold">37.2ms</text>
+<circle cx="311.4" cy="433" r="4" fill="#FFFFFF" stroke="#F54A45" stroke-width="2" data-role="series-point"/>
+<text x="311.4" y="421" font-size="12" fill="#D83931" font-weight="bold" text-anchor="middle">79ms</text>
+<circle cx="532.1" cy="409.6" r="4" fill="#FFFFFF" stroke="#F54A45" stroke-width="2" data-role="series-point"/>
+<text x="532.1" y="431.6" font-size="12" fill="#D83931" font-weight="bold" text-anchor="middle">176.8ms</text>
+<circle cx="752.9" cy="349.1" r="4" fill="#FFFFFF" stroke="#F54A45" stroke-width="2" data-role="series-point"/>
+<text x="760.9" y="369.1" font-size="12" fill="#D83931" font-weight="bold">428.9ms</text>
+<circle cx="973.6" cy="174" r="4" fill="#FFFFFF" stroke="#F54A45" stroke-width="2" data-role="series-point"/>
+<polyline points="90.6,450.6 311.4,449.1 532.1,446.3 752.9,440.6 973.6,429.2" fill="none" stroke="#34C724" stroke-width="2.5"/>
+<circle cx="90.6" cy="450.6" r="4" fill="#FFFFFF" stroke="#34C724" stroke-width="2" data-role="series-point"/>
+<circle cx="311.4" cy="449.1" r="4" fill="#FFFFFF" stroke="#34C724" stroke-width="2" data-role="series-point"/>
+<circle cx="532.1" cy="446.3" r="4" fill="#FFFFFF" stroke="#34C724" stroke-width="2" data-role="series-point"/>
+<circle cx="752.9" cy="440.6" r="4" fill="#FFFFFF" stroke="#34C724" stroke-width="2" data-role="series-point"/>
+<text x="752.9" y="428.6" font-size="12" fill="#2EA121" font-weight="bold" text-anchor="middle">47.6ms</text>
+<circle cx="973.6" cy="429.2" r="4" fill="#FFFFFF" stroke="#34C724" stroke-width="2" data-role="series-point"/>
+<text x="985.6" y="175" font-size="13" fill="#D83931" font-weight="bold">驱逐后全量重算</text>
+<text x="985.6" y="191" font-size="12" fill="#D83931">1158.4ms</text>
+<text x="985.6" y="430.2" font-size="13" fill="#2EA121" font-weight="bold">Host HiCache 热回拉</text>
+<text x="985.6" y="446.2" font-size="12" fill="#2EA121">95.2ms</text>
+<text x="965.6" y="164" font-size="13" fill="#D83931" font-weight="bold" text-anchor="end">12.2× 差距</text>
+<text x="40" y="544" font-size="12" fill="#646A73" data-role="source">来源：28-agentic-serving-router/sim_sgl_router.py --scenario hicache</text>
+</svg>

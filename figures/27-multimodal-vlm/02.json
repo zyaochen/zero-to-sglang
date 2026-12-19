@@ -1,0 +1,49 @@
+{
+  "type": "tree",
+  "title": "内容哈希占位符让文本与图像共用一棵按页索引的 Radix 树",
+  "subtitle": "page_size=16 时子节点按首页元组索引，避免不同图像在 vision_start 冲突",
+  "source": "来源：27-multimodal-vlm/sim_vlm_radix.py 树结构建模",
+  "root": {
+    "label": "Root（lock=1）",
+    "sub": "统一文本与图像前缀树",
+    "tone": "main",
+    "children": [
+      {
+        "label": "System Prompt",
+        "sub": "128 tok（8 页，共享）",
+        "tone": "base",
+        "children": [
+          {
+            "label": "图像 A（pad_value A）",
+            "sub": "1196 tok · lock_ref=2",
+            "tone": "good",
+            "emph": true,
+            "children": [
+              {
+                "label": "追问 1（URL sig=1）",
+                "sub": "已缓存 64 tok"
+              },
+              {
+                "label": "追问 2（URL sig=2）",
+                "sub": "复用图像 A 1183 tok",
+                "tone": "good"
+              }
+            ]
+          },
+          {
+            "label": "图像 B（pad_value B）",
+            "sub": "首页元组独立 · lock_ref=0",
+            "tone": "contrast",
+            "children": [
+              {
+                "label": "独立请求 3",
+                "sub": "仅共享系统提示 128 tok",
+                "tone": "base"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

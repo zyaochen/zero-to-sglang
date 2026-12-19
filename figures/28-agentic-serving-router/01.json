@@ -1,0 +1,66 @@
+{
+  "type": "graph",
+  "title": "SGLang Router 用近似基数树和双阈值在缓存与负载间切道",
+  "subtitle": "Rust 路由层不逐请求询问 Worker，仅靠本地队列差和影子前缀树完成亚毫秒分流",
+  "source": "来源：SGLang Router（sgl-router）v1.0.0 架构整理",
+  "stages": [
+    {
+      "name": "请求入口",
+      "nodes": [
+        {
+          "id": "agent",
+          "title": "Agent 流量",
+          "sub": "多轮工具调用 · 并行分支",
+          "tone": "base"
+        }
+      ]
+    },
+    {
+      "name": "状态判定",
+      "nodes": [
+        {
+          "id": "gate",
+          "title": "双阈值判断",
+          "sub": "abs 差值 + rel 倍率",
+          "tone": "main",
+          "emph": true
+        }
+      ]
+    },
+    {
+      "name": "路由双车道",
+      "nodes": [
+        {
+          "id": "tree",
+          "title": "近似 Radix 树",
+          "sub": "均衡时走 LPM 缓存亲和",
+          "tone": "good"
+        },
+        {
+          "id": "lb",
+          "title": "最短队列切道",
+          "sub": "失衡时切负载均衡泄洪",
+          "tone": "contrast"
+        }
+      ]
+    },
+    {
+      "name": "推理集群",
+      "nodes": [
+        {
+          "id": "workers",
+          "title": "8 Worker 集群",
+          "sub": "GPU Radix + Host HiCache",
+          "tone": "main"
+        }
+      ]
+    }
+  ],
+  "edges": [
+    {"from": "agent", "to": "gate"},
+    {"from": "gate", "to": "tree", "label": "均衡", "tone": "good"},
+    {"from": "gate", "to": "lb", "label": "失衡", "tone": "risk"},
+    {"from": "tree", "to": "workers"},
+    {"from": "lb", "to": "workers"}
+  ]
+}
