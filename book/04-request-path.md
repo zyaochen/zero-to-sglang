@@ -8,7 +8,7 @@
 >
 > **代码**：[zero-to-sglang/04-request-path](../04-request-path)。sim_three_procs.py 用 multiprocessing 起三个进程、三条队列，在 CPU 上复现整条路径，模型计算用 sleep 代替，事件顺序和线上一致。incr_detok.py 单独拎出增量反分词的状态机，逐 step 打印。行号按主干 8fabf5e 核对。
 
-# 导读：结论先行
+## 导读：结论先行
 
 1. **默认拓扑是三个进程，不是一个**。HTTP 服务和 TokenizerManager 在主进程，调度器是独立子进程，反分词器也是独立子进程。分词、JSON 序列化这些纯 CPU 活不进调度循环，反分词的批量解码可以和 GPU 前向重叠，谁也不挡谁。
 2. **进程之间只有三条承载请求的 ZMQ 通道，全是 PUSH 到 PULL 的单向流**。分词后的请求去调度器，token id 批次去反分词器，文本增量批次回主进程。载荷默认走 pickle（SGLANG_USE_PICKLE_IPC 默认开），关掉则用 msgspec 编 msgpack。启停 RPC 和指标走另外两条通道，不承载请求。
@@ -22,7 +22,7 @@
 
 **📎 与系列其他文档的分工**：连续批处理为什么能把多个请求塞进一次前向，见 [SGL-02｜上手｜推理账本：显存、KV 与 Roofline](./02-ledger.md)。TTFT、ITL 的外部口径和尾延迟怎么量，见 [SGL-03｜上手｜指标与压测：TTFT、TPOT、ITL 与 goodput](./03-bench.md)。调度器每一轮怎么在 KV 预算下挑请求、waiting 队列怎么进 running，留给 [SGL-05｜原理｜调度器：waiting、running 与 KV 预算](./05-scheduler.md)。多卡张量并行的 rank 拓扑，留给 [SGL-11｜原理｜并行：TP、DP Attention、EP 怎么组合](./11-parallelism.md)。
 
-# 第 1 章 问题：一个 token 从 GPU 到屏幕要经过多少道手
+## 第 1 章 问题：一个 token 从 GPU 到屏幕要经过多少道手
 
 写过 HTTP 服务的人第一次读推理引擎的代码，通常会有三个不适应：处理请求的不止一个进程，进程间不用 RPC 框架而用裸 ZMQ，模型吐出来的是 token id，到用户屏幕上却要变回完整的字符串，而且不能闪乱码。具体落到问题上：
 
@@ -44,9 +44,9 @@
 | TTFT 高了先查哪一段 | 2.5 |
 | 客户端断连后请求会不会白跑 | 2.6 |
 
-# 第 2 章 原理：三进程、三通道、两套节拍
+## 第 2 章 原理：三进程、三通道、两套节拍
 
-## 2.1 三个进程的分工逻辑
+### 2.1 三个进程的分工逻辑
 
 引擎启动时，[engine.py:1002](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/entrypoints/engine.py#L1002) 附近的主进程先起好 HTTP 服务和 TokenizerManager，然后显式拉起两个 multiprocessing 子进程：调度器在 [engine.py:956](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/entrypoints/engine.py#L956)，反分词器在 [engine.py:1062](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/entrypoints/engine.py#L1062)，反分词器的进程名特意设成 sglang::detokenizer，在 top 里一眼能认出来。
 
@@ -58,7 +58,7 @@
 
 多一层进程就多一跳 IPC，这个代价是有意付的。vLLM v1 走的是另一条路，反分词留在 API server 的输出处理循环里，靠多开 API server 分摊 CPU[[1]](https://github.com/vllm-project/vllm/blob/a23fd9903418de0e1d3757bb23e2f1697eb066f3/vllm/v1/engine/detokenizer.py)；两种做法的取舍放在 2.7 节对照。分词侧同理：默认分词在主进程协程里做（很快），高 QPS 或慢 tokenizer 时可以用 --tokenizer-worker-num 起多个 TokenizerWorker 进程，分词结果经 tokenizer_worker_ipc_name 回传，这是第四条可能出现的通道。
 
-## 2.2 三条 ZMQ 通道与线上的消息类型
+### 2.2 三条 ZMQ 通道与线上的消息类型
 
 通道名都是启动参数，默认值在 server_args 的 PortArgs 里（[server_args.py:733](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/server_args.py#L733) 附近），端点名是临时文件形式的 ipc:// 地址。三条主通道方向固定：
 
@@ -81,7 +81,7 @@ ZMQ 在这里承担的是「带缓冲的、单向的、成批的字节管道」�
 - 回主进程的 BatchStrOutput 里 rids 和 output_strs 等长：即使某个请求这一轮的增量是空串（半个 UTF-8 字符），它照样占一个位置，主进程照样唤醒它。
 - AbortReq 是和正常请求同一条通道的特殊消息，调度器在抽干队列时遇到就从 waiting 和 running 里摘掉，没有专门的取消通道。
 
-## 2.3 输出节拍：OutputStreamer 的三条规则
+### 2.3 输出节拍：OutputStreamer 的三条规则
 
 模型每个 decode step 都产出新 token，但不是每步都该往通道里送。决策在调度侧的 OutputStreamer 里，核心是 [output_streamer.py:137](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler_components/output_streamer.py#L137) 的 stream_output，判定逻辑集中在累加器的 accept 方法（[output_streamer.py:449](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler_components/output_streamer.py#L449) 附近）。三条规则：
 
@@ -99,7 +99,7 @@ ZMQ 在这里承担的是「带缓冲的、单向的、成批的字节管道」�
 
 ![每一步都出 token，但什么时候往外送由三条规则决定](assets/04-request-path/fig-02.svg)
 
-## 2.4 反分词：三个偏移和半个汉字
+### 2.4 反分词：三个偏移和半个汉字
 
 这是全篇最绕的一块，先看现象，再看状态机。
 
@@ -126,7 +126,7 @@ find_printable_text 在 [utils.py:345](https://github.com/sgl-project/sglang/blo
 
 还有一个容量问题。DecodeStatus 存在一个有限容量的有序字典里（[detokenizer_manager.py:532](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/detokenizer_manager.py#L532) 的 LimitedCapacityDict），容量上限 [detokenizer_manager.py:73](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/detokenizer_manager.py#L73) 的 SGLANG_DETOKENIZER_MAX_STATES 默认 65536，满了挤掉最老的请求。正常并发下永远用不完，但异常场景（海量 aborted 请求的尾包还在飞、或进程长期不重启）下旧状态被挤掉、新包再来找就会抛 RuntimeError，报错信息直接指向 GitHub issue #2812[[6]](https://github.com/sgl-project/sglang/issues/2812)。配套模拟把容量调到 2 就能稳定复现这个退出。
 
-## 2.5 把 TTFT 拆成五段
+### 2.5 把 TTFT 拆成五段
 
 ![SGL-03 的 TTFT 在服务端可以拆成五段；每个 chunk 走一次 detok 往返](assets/04-request-path/fig-04.svg)
 
@@ -146,7 +146,7 @@ response_sent_to_client_time 在 \_stream_one_response 真正把 chunk yield 出
 
 比例随负载移动：轻载、短 prompt 时 prefill 占一半以上很正常；一旦 #queue-req 开始堆积，第 2 段的增长速度会让其他三段全部变得无所谓，这和 SGL-03 拐点之后 TTFT 一档涨十倍的观察是同一件事的内外两面。prefill 被 chunked 拆多轮时，prefill_finished_time 记录最后一个 chunk 完成，中间每轮的边界另有 last_chunked_prefill_finish_time 一类字段，排查被插队的 TTFT 时要用细粒度字段。
 
-## 2.6 断连、取消与尾包
+### 2.6 断连、取消与尾包
 
 流式响应是 FastAPI 的 StreamingResponse，media_type 是 text/event-stream，每个输出 yield 一帧 \`data: JSON文本\n\n\`，最后一帧是 \`data: [DONE]\n\n\`，data 字段和空行分隔遵循 SSE 规范[[7]](https://html.spec.whatwg.org/multipage/server-sent-events.html)；JSON 载荷和 [DONE] 结束标记是这里的接口约定，FastAPI 的 StreamingResponse 用法见官方文档[[8]](https://fastapi.tiangolo.com/advanced/custom-response/#streamingresponse)。生成器在路由 [http_server.py:933](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/entrypoints/http_server.py#L933) 附近，真正推帧的循环在 [http_server.py:956](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/entrypoints/http_server.py#L956) 到 [http_server.py:975](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/entrypoints/http_server.py#L975)。
 
@@ -156,7 +156,7 @@ response_sent_to_client_time 在 \_stream_one_response 真正把 chunk yield 出
 
 /v1/chat/completions 走同一个 TokenizerManager，差别只在 HTTP 层：chat 模板渲染在分词前，delta 文本按 OpenAI 的 choices[].delta.content 切片，在 serving_chat.py 里完成。理解了原生路径，OpenAI 兼容层就是多一层格式翻译。
 
-## 2.7 vLLM 的做法
+### 2.7 vLLM 的做法
 
 vLLM v1 的进程拓扑只有两层。API server 进程里跑 FastAPI、分词和输出处理；EngineCore 进程跑调度器，再为每张 GPU 拉一个 worker 进程，两层之间用 ZMQ 通信[[9]](https://docs.vllm.ai/en/latest/design/arch_overview.html)[[10]](https://docs.vllm.ai/en/latest/design/multiprocessing.html)。反分词放在 API server 的输出处理循环里，用增量的 DecodeStream 逐 token 解码[[1]](https://github.com/vllm-project/vllm/blob/a23fd9903418de0e1d3757bb23e2f1697eb066f3/vllm/v1/engine/detokenizer.py)。API server 不够用时用 --api-server-count 横向加进程，开 DP 时默认与 DP 规模相同。
 
@@ -171,7 +171,7 @@ vLLM v1 的进程拓扑只有两层。API server 进程里跑 FastAPI、分词�
 
 ![vLLM 少一个进程，SGLang 多一跳换隔离](assets/04-request-path/fig-05.svg)
 
-# 第 3 章 源码走读：一条请求的 15 个落脚点
+## 第 3 章 源码走读：一条请求的 15 个落脚点
 
 按一条流式请求触达代码的顺序列。行号对应主干 8fabf5e，顺着读一遍就是图 2 的时序。
 
@@ -200,11 +200,11 @@ vLLM v1 的进程拓扑只有两层。API server 进程里跑 FastAPI、分词�
 - 反分词进程是同步 zmq Context，没有 asyncio：它的活是纯 CPU 批处理，事件循环只需要「收一批、解一批、发一批」，协程化没有收益，反而增加调度不确定性。
 - DecodeStatus 的淘汰是「静默挤掉、用时才报错」：挤掉本身不打日志，等被挤请求的下一包到达才抛 RuntimeError。排查 #2812 类问题时，报错的请求往往不是元凶，容量是被更早的请求潮占满的。
 
-# 第 4 章 实验：在 CPU 上跑完整条路径
+## 第 4 章 实验：在 CPU 上跑完整条路径
 
 两个脚本只用标准库，模型计算用 sleep 代替，数字没有性能意义，只保证事件顺序和线上一致：首 token 立即推、之后按 interval 攒、不完整 UTF-8 暂不提交、finish 发尾包。
 
-## 4.1 默认：六条流式请求
+### 4.1 默认：六条流式请求
 
 ```bash
 cd zero-to-sglang/04-request-path
@@ -223,7 +223,7 @@ python3 sim_three_procs.py
 
 两个数对照前面的原理看：48 个输出 token 产生 48 个 chunk，chunk 数和 token 数一一对应，即使增量是空串也占一帧，其中 6 个空串对应 3 个汉字各自的前两个字节；ITL 中位 2.1 ms 就是一个 decode step（sleep 2 ms）加一点进程往返。
 
-## 4.2 调 stream_interval，看 ITL 成比例变差
+### 4.2 调 stream_interval，看 ITL 成比例变差
 
 ```bash
 python3 sim_three_procs.py --stream-interval 4 --requests 3
@@ -236,7 +236,7 @@ python3 sim_three_procs.py --stream-interval 4 --requests 3
 
 chunk 数从 48 降到约 13（攒 4 个发一次，加上首尾特例），ITL 中位从 2.1 变成 8.3，约 4 倍；TTFT 反而更小，纯粹是进程启动的随机差，首 token 特例保证它不随 interval 变大。线上把 stream_interval 调大通常是为了降低高并发下 SSE 帧和协程唤醒的密度，代价直接落在用户感知的流畅度上。
 
-## 4.3 非流式：50 token 一次的强制心跳
+### 4.3 非流式：50 token 一次的强制心跳
 
 ```bash
 python3 sim_three_procs.py --nonstream 2 --force-interval 10 --requests 4 --max-new 40
@@ -250,7 +250,7 @@ python3 sim_three_procs.py --nonstream 2 --force-interval 10 --requests 4 --max-
 
 两条非流式请求 40 个 token 只收到 4 次推送：每 10 个 token 一次强制心跳加最后全文（线上默认 50，用 --force-interval 调小方便观察）。心跳之间的间隔 20.8 ms 正好是 10 个 decode step。非流式的拼接结果不做逐字节断言，因为它收到的本来就不是增量序列。
 
-## 4.4 把 DecodeStatus 容量调到 2，复现 #2812
+### 4.4 把 DecodeStatus 容量调到 2，复现 #2812
 
 ```bash
 python3 sim_three_procs.py --requests 8 --max-states 2
@@ -264,7 +264,7 @@ python3 sim_three_procs.py --requests 8 --max-states 2
 
 8 条请求的状态塞进容量 2 的字典，最老的不断被挤掉，后续包到达时反分词进程抛错退出，主进程检测到子进程死亡后给出和线上同款的处置提示。这个实验也顺带验证了为什么反分词器的崩溃必须被显式上报：三个进程是管道，中间一环静默消失，表现为主进程所有请求集体等到 4 秒超时。
 
-## 4.5 单看一个汉字的三步
+### 4.5 单看一个汉字的三步
 
 ```bash
 python3 incr_detok.py
@@ -288,9 +288,9 @@ step               新到 token     new_text   提交?  发出
 
 > 💡 **实验记录**：五个实验各跑了一遍，重点观察两个对照：interval=1 对 4 的 chunk 数与 ITL，以及 --max-states 2 时主进程的集体超时现象。又把 --batch-notify-size 改成 1 跑高并发，对比逐请求唤醒和攒批唤醒的差别（模拟里用 time.sleep(0) 让出 GIL 对应 asyncio.sleep(0)）。全部命令和期望输出见 [README.md](../04-request-path/README.md)，状态机实现见 [sim_three_procs.py](../04-request-path/sim_three_procs.py)。
 
-# 第 5 章：调过的参数和踩过的坑
+## 第 5 章：调过的参数和踩过的坑
 
-## 5.1 动过的参数
+### 5.1 动过的参数
 
 | 参数或环境变量 | 默认 | 管什么 | 什么时候动它 |
 |-|-|-|-|
@@ -303,7 +303,7 @@ step               新到 token     new_text   提交?  发出
 | SGLANG_REQUEST_STATE_WAIT_TIMEOUT | 4s | 主进程等输出的事件超时 | 只在极慢 GPU + 超大 chunk 可能误杀时调大，不拿它掩盖卡死 |
 | --incremental-streaming-output | false | 回包是否为互不重叠的文本段 | 需要按段消费的下游才开；普通拼接客户端不必开 |
 
-## 5.2 踩过的坑
+### 5.2 踩过的坑
 
 > 💡 **踩过的坑**：我们以为 stream_interval 能降 TTFT。首 token 有必发特例，调 interval 动的只是稳态 ITL 和 chunk 密度。后来降 TTFT 时改去动排队长度、chunked prefill 或前缀缓存，方向完全不同。
 
@@ -317,13 +317,13 @@ step               新到 token     new_text   提交?  发出
 
 > 💡 **踩过的坑**：在主进程的请求协程里做重活。鉴权回调、分词后处理、自定义日志如果是阻塞调用，会直接占住事件循环，拖慢同进程所有请求的唤醒和 SSE 序列化，这正是三进程设计想避免的事。后来把重 CPU 活挪到了线程池或独立服务。
 
-## 5.3 我们的看法
+### 5.3 我们的看法
 
 这套架构读下来，我们最大的启发是「按资源类型拆进程」的克制：GPU 一个循环、CPU 批处理一个循环、IO 协程一个循环，彼此只通过三条方向固定的窄通道通信。通道窄反而好排查：消息类型屈指可数，每种都能在纸上画出生死周期，排查问题时可以逐跳截。我们见过不少自研推理服务把采样后处理、业务回调、日志上报全塞进调度线程，最后谁都不敢动，差别就在第一天有没有把这几条边界画清楚。
 
 反分词那段状态机则是另一种教材：它没有追求「一步到位的正确」，而是允许自己暂时发出空串、暂不提交、下一轮重试，靠三个偏移和一条 pending 不变量把正确性收敛回来。分布式和流式系统里这类「最终对齐但中间有空窗」的设计很常见，理解了 sent_offset 为什么永远不小于 decoded_text_len，就掌握了读这类代码的钥匙。
 
-# 第 6 章：上线核对和下一步
+## 第 6 章：上线核对和下一步
 
 > 📌 **上线前逐条核对**
 > - 能默画三进程三通道拓扑，说得出每条通道的方向、套接字类型和载荷类型
@@ -340,7 +340,7 @@ step               新到 token     new_text   提交?  发出
 
 下一步：[SGL-05｜原理｜调度器：waiting、running 与 KV 预算](./05-scheduler.md) 进到调度器内部，看 event_loop_normal 每一轮怎么从 waiting_queue 挑请求、KV 预算怎么算、prefill 和 decode 怎么组 batch。本篇里的「KV 预算够才进 running」和 prefill 优先插队，在那里会展开成完整的准入与抢占逻辑。
 
-# 参考文献
+## 参考文献
 
 按正文首次引用顺序编号，资料截至 2026 年 10 月底。源码以 sgl-project/sglang 主干提交 8fabf5e（2026 年 10 月 28 日）和 v0.5.22 发行版为准。
 

@@ -75,6 +75,12 @@ markdown_extensions:
 extra:
   katex: true
   repo_prefix: "book"
+  nav_stages:
+    上手: 上手
+    原理: 原理
+    实战: 实战
+    前沿: 前沿
+    专题: 专题
   social:
     - icon: fontawesome/brands/github
       link: https://github.com/zyaochen

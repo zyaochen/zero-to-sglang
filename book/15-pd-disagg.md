@@ -16,7 +16,7 @@
 >
 > **代码**：[zero-to-sglang/15-pd-disagg](../15-pd-disagg)。pd_sim.py 算每个 rank 的 KV 字节、四种链路的耗时和流水尾巴、描述符计数和 P:D 配比，用事件模拟对比合并部署和 1P1D，并复现 decode 准入、队头阻塞和两种分配策略的占槽时间。resolve_sim.py 移植 --disaggregation-mode 的解析和校验链。只用标准库，行号按主干 8fabf5e 核对。
 
-# 导读：结论先行
+## 导读：结论先行
 
 1. **一条请求同时发给两个实例**。router 选一对 P、D，往请求里塞进 bootstrap_host、bootstrap_port 和一个随机的 bootstrap_room，同一份请求并发发给两边。P 和 D 各自建一个传输对象，靠 bootstrap_room 对上号：D 先按预算在自己的 KV 池里分好槽位，把页下标告诉 P；P 照常 prefill，每算完一块就把这块的 KV 直接写进 D 的显存。D 收齐以后跳过 prefill，直接把请求拼进 decode batch。
 2. **搬运几乎全被计算盖住**。70B TP4 一条 32K 请求每个 rank 要搬 2.7 GB，400G 网卡整段要 67 ms；可 P 是一块一块算、一块一块发的，搬运和下一块的计算重叠，露在 TTFT 上的只剩最后一块，16.8 ms，而且不随 prompt 长度涨。链路慢到跟不上计算时，块会在网卡上排队，这时候 TTFT 才真正被拖慢。
@@ -32,7 +32,7 @@
 
 **📎 与系列其他文档的分工**：本篇讲 prefill 和 decode 拆到两组机器以后，KV 怎么传、两边各自怎么调度、比例怎么定。两者的算力和带宽特征为什么不同，见 [SGL-02｜上手｜推理账本：显存、KV 与 Roofline](./02-ledger.md)。调度器的事件循环和 batch 怎么组，见 [SGL-05｜原理｜调度器：waiting、running 与 KV 预算](./05-scheduler.md)，P 和 D 两侧各自换了一套事件循环。chunked prefill 和 decode 抢同一张卡的问题，见 [SGL-06｜原理｜Chunked prefill：切块大小、mixed chunk 与 TTFT / ITL 的取舍](./06-chunked-prefill.md)，PD 分离是它的另一种解法。KV 池、页表和 req_to_token_pool，见 [SGL-07｜原理｜内存池与页表：req_to_token、token_to_kv 与 page size](./07-memory-pool.md)，D 侧的预分配就建在它们上面。radix cache 在 P 侧照常开、在 D 侧默认关，见 [SGL-08｜原理｜RadixAttention：基数树的匹配、插入、加锁与驱逐](./08-radix-attention.md)。TP、DP attention 和多机部署，见 [SGL-11｜原理｜并行：TP、DP Attention、EP 怎么组合](./11-parallelism.md)。HiCache 的 L3 作为 P 和 D 之间的另一条 KV 通道，见 [SGL-14｜原理｜HiCache：显存、主机内存、远端存储三层 KV 缓存](./14-hicache.md)。
 
-# 第 1 章 问题：prefill 和 decode 抢一张卡
+## 第 1 章 问题：prefill 和 decode 抢一张卡
 
 线上常见的情形：
 
@@ -63,9 +63,9 @@
 | Mooncake、NIXL 怎么选，router 和 HiCache 在里面做什么 | 2.9 |
 | 启动报错和参数被改写 | 4.6 |
 
-# 第 2 章 原理：跨组路由、KV 传输与 D 侧准入
+## 第 2 章 原理：跨组路由、KV 传输与 D 侧准入
 
-## 2.1 拆分动机：同一张卡上的两种负载
+### 2.1 拆分动机：同一张卡上的两种负载
 
 prefill 一次把几千上万个 token 送进模型，矩阵乘的 M 维很大，GPU 的算力被吃满；decode 每一步每条请求只出一个 token，每一步都要把全部权重和这批请求的 KV 读一遍，瓶颈在显存带宽。两种负载放在同一张卡、同一个调度器里，就得轮流用这张卡。SGLang 默认的事件循环里 prefill 优先，一条长 prompt 被切成的若干 chunk 一块接一块地跑，这段时间里 running batch 里的请求一个 token 都出不来[SGL-06｜原理｜Chunked prefill：切块大小、mixed chunk 与 TTFT / ITL 的取舍](./06-chunked-prefill.md)。开头那条 32K 的 prompt 就是这样把同卡请求的一步拉长到 1629.5 ms 的。
 
@@ -81,7 +81,7 @@ LMSYS 在 96 张 H100 上部署 DeepSeek-V3 时还碰到第三个：DeepEP 的 n
 
 ![prefill 吃算力、decode 吃带宽，放一张卡上只能轮流用](assets/15-pd-disagg/fig-02.svg)
 
-## 2.2 请求在 P 与 D 之间的流转路径
+### 2.2 请求在 P 与 D 之间的流转路径
 
 入口是 router（sgl-model-gateway）。它按 prefill 和 decode 各自的负载均衡策略选出一对实例[（pd_router.rs:1074）](https://github.com/sgl-project/sglang/blob/8fabf5e/sgl-model-gateway/src/routers/http/pd_router.rs#L1074)，往请求体里塞进三个字段[（:251）](https://github.com/sgl-project/sglang/blob/8fabf5e/sgl-model-gateway/src/routers/http/pd_router.rs#L251)：bootstrap_host 和 bootstrap_port 是 P 实例 bootstrap server 的地址，bootstrap_room 是一个随机的 64 位整数，批量请求就塞成数组[（:256）](https://github.com/sgl-project/sglang/blob/8fabf5e/sgl-model-gateway/src/routers/http/pd_router.rs#L256)。
 
@@ -99,7 +99,7 @@ D 的事件循环[（:3126）](https://github.com/sgl-project/sglang/blob/8fabf5
 
 两侧的 radix cache 默认不对称：P 照常开，多轮对话的前缀在 P 上命中；D 默认关，启动时打一行 Radix cache is disabled for decode server[（pd_disaggregation_hook.py:23）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/pd_disaggregation_hook.py#L23)。D 上开 radix（--disaggregation-decode-enable-radix-cache）目前标成 EXPERIMENTAL。PD 模式下 Responses API 的 store、previous_response_id、background 和内置工具都不支持[[9]](https://docs.sglang.io/docs/advanced_features/pd_disaggregation)。
 
-## 2.3 KV 搬运：字节数与 chunk 流水
+### 2.3 KV 搬运：字节数与 chunk 流水
 
 先算一条请求在每个 rank 上要搬多少字节。每个 token 每个 rank 的 KV 字节数等于层数 × 本 rank 的 KV 头数 × head_dim × 2（K 和 V）× 每个元素的字节数。Llama-3.1-70B 用 TP4、BF16：80 × 2 × 128 × 2 × 2 = 81,920 B。
 
@@ -117,7 +117,7 @@ MLA 要单独算。DeepSeek-V3 每个 token 每层存一个 576 维的 latent，
 
 数据面默认用 Mooncake 的 Transfer Engine，P 直接 RDMA 写 D 的显存，D 的 CPU 不参与[[15]](https://github.com/kvcache-ai/Mooncake)。机内或者 GB200 NVL72 这样的 NVLink 域里，可以把 KV 池分配在 NVLink 可访问的内存上，走 NVLink 写过去：NVL72 设 SGLANG_MOONCAKE_CUSTOM_MEM_POOL=NVLINK 和 MC_FORCE_MNNVL=True，单机内设 INTRA_NODE_NVLINK 和 MC_INTRANODE_NVLINK=true[[9]](https://docs.sglang.io/docs/advanced_features/pd_disaggregation)[[16]](https://www.lmsys.org/blog/2025-06-16-gb200-part-1/)。aux 数据量很小，仍然走 TCP。
 
-## 2.4 描述符、异构 TP 和 staging
+### 2.4 描述符、异构 TP 和 staging
 
 带宽算对了还不够，传输引擎每提交一段连续内存都有固定开销，所以要数一条请求被切成多少段。同 TP 时走 \_send_kvcache_generic[（mooncake/conn.py:1028）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/disaggregation/mooncake/conn.py#L1028)：先用 group_concurrent_contiguous 把 P 侧和 D 侧的页下标对齐，两边下标同时连续才合成一段[（common/utils.py:132）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/disaggregation/common/utils.py#L132)；然后每段每层一个描述符，MHA 和 GQA 的 K、V 各一个。Llama-3.1-8B 32 层，一段就是 64 个描述符。
 
@@ -137,7 +137,7 @@ staging 是针对这个问题的补丁。打开 SGLANG_DISAGG_STAGING_BUFFER 以
 
 ![两侧 TP 不一样时描述符暴涨，staging 先拼成大块再发](assets/15-pd-disagg/fig-03.svg)
 
-## 2.5 D 侧的准入决策
+### 2.5 D 侧的准入决策
 
 D 的 KV 池是 decode 用的，每条请求进来以后还要一直往里长。如果 D 来者不拒，等 running batch 里的请求越长越多，显存不够就得 retract，而 D 上 retract 一条请求的代价比普通实例高：它的 KV 是从 P 搬来的，要么备份到主机内存，要么丢掉重新走一遍 prefill。所以 pop_preallocated 每次分配前都算一本预算账[（decode.py:1336）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/disaggregation/decode.py#L1336)。
 
@@ -153,7 +153,7 @@ D 的 KV 池是 decode 用的，每条请求进来以后还要一直往里长。
 
 除了 token，还有请求槽位。DecodeReqToTokenPool 在 max_running_requests 之外多留 pre_alloc_size 行给预分配和传输中的请求[（:174）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/disaggregation/decode.py#L174)，这个数由 --disaggregation-decode-extra-slots 决定[（disagg.py:113）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/disagg.py#L113)：不写时默认 0，只有每个 worker 的 max_running_requests 不超过 32 才补成它的两倍。小 batch 的 D 不补这几行，running batch 一满，预分配就因为没有空行停下来，P 那边的请求全堵在 Bootstrap 队列。
 
-## 2.6 状态、超时和失败
+### 2.6 状态、超时和失败
 
 P 和 D 之间没有回调，每个传输对象的进度靠轮询。KVPoll 有五个值[（base/conn.py:123）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/disaggregation/base/conn.py#L123)：0 Failed、1 Bootstrapping（还在和对端握手）、2 WaitingForInput（握手完成，等 P 那边有数据可发）、3 Transferring、4 Success。
 
@@ -171,7 +171,7 @@ KV 传错了比传失败更难查。--disaggregation-enable-kv-checksum 让 P �
 
 ![PD 分离的请求卡在哪，看五个队列数；失败只返回错误，不会降级](assets/15-pd-disagg/fig-04.svg)
 
-## 2.7 两种分配策略：early 和 prefill_complete
+### 2.7 两种分配策略：early 和 prefill_complete
 
 默认的 early 策略里，D 一收到请求就分槽位，这个槽位从 P 排队、P 计算一直占到 KV 传完。P 不忙时这段时间就是 prefill 本身；P 一积压，D 上就有一大片显存被还没开算的请求占着。4.5 节的例子：70B TP4、20000 token 的请求，P 不排队时 early 占槽 1.53 秒；P 排队 10 秒时占槽 11.53 秒，折合 231 k token-秒，这些显存本来可以多跑几十条 decode。
 
@@ -185,7 +185,7 @@ KV 传错了比传失败更难查。--disaggregation-enable-kv-checksum 让 P �
 
 ![P 一积压，early 策略下 D 的槽位就被还没开算的请求占着](assets/15-pd-disagg/fig-05.svg)
 
-## 2.8 P 和 D 配几比几
+### 2.8 P 和 D 配几比几
 
 配比的算法很朴素：分别算一个 P 实例和一个 D 实例在 SLO 下能接多少请求率，D 的除以 P 的，就是一个 D 要配几个 P。4.2 节的模型是这样算的：P 的服务时间按一个 chunk 里能拼几条请求算，排队按 M/D/1，TTFT = 单条计算 + 排队 + 搬运尾巴，二分找出 TTFT 不超过 SLO 的最大请求率。
 
@@ -201,7 +201,7 @@ Llama-3.1-70B、P 和 D 都是 TP4、400G RDMA，四种负载的结论很不一�
 
 SGLang 这边，--enable-pd-role-switch 允许运行时把一个实例从 P 切成 D 或反过来，可它不重建 EP、MoE all-to-all、PP、DCP 和投机解码的状态，开了这些特性就拒绝启动。集群层面的扩缩通常交给 Dynamo、llm-d 或 RBG 这类编排系统，按 P 和 D 两种角色分别扩[[21]](https://github.com/ai-dynamo/dynamo)[[22]](https://github.com/llm-d/llm-d)[[23]](https://github.com/sgl-project/rbg)。
 
-## 2.9 传输后端、router 和 HiCache
+### 2.9 传输后端、router 和 HiCache
 
 --disaggregation-transfer-backend 有五个取值：mooncake（默认）、nixl、mori、ascend、fake。Mooncake 和 NIXL 是文档主推的两个[[9]](https://docs.sglang.io/docs/advanced_features/pd_disaggregation)。Mooncake 在 RDMA 网卡上直接用，--disaggregation-ib-device 可以写 mlx5_0、逗号分隔的多张卡、每张 GPU 一张卡的 JSON 映射或者 JSON 文件路径。
 
@@ -215,7 +215,7 @@ router 用 sgl-model-gateway，--pd-disaggregation 模式下分别给 P 和 D �
 
 HiCache 的 L3 给 P 和 D 之间开了另一条 KV 通道[SGL-14｜原理｜HiCache：显存、主机内存、远端存储三层 KV 缓存](./14-hicache.md)。最佳实践文档里的 PD 配置是：P 开 HiCache，用 3FS 作 L3、page_first_direct 布局；D 加 --disaggregation-decode-enable-offload-kvcache，一条请求 decode 完，把它生成的 KV 写回 L3[[25]](https://docs.sglang.io/docs/advanced_features/hicache_best_practices)。多轮对话的下一轮到了 P，上一轮的问题和回答都能从 L3 命中，P 只算新的那一段。这和 Mooncake 论文里以 KV 池为中心的架构是一个思路，LMCache 在 vLLM 那边做的也是同一件事[[3]](https://arxiv.org/abs/2407.00079)[[26]](https://arxiv.org/abs/2510.09665)[[27]](https://docs.sglang.io/docs/advanced_features/hicache_design)。
 
-## 2.10 vLLM 的做法
+### 2.10 vLLM 的做法
 
 vLLM 的 PD 分离通过 kv_transfer_config 配置，kv_role 取 kv_producer、kv_consumer 或 kv_both[[28]](https://docs.vllm.ai/en/latest/features/disagg_prefill.html)。最常用的 NixlConnector 由 Decode 端经 RDMA 主动拉 KV；Prefill 端为待拉取的 KV 设租期 kv_lease_duration，Decode 靠心跳续租，超时就回收，避免对端崩溃后 KV 永远挂着[[29]](https://docs.vllm.ai/en/latest/features/nixl_connector_usage.html)。拉取失败按 kv_load_failure_policy 处理，可以直接报错，也可以在 Decode 端重算。最近修过一个 P/D 容错路径里的块泄漏[[30]](https://github.com/vllm-project/vllm/pull/56430)。
 
@@ -230,7 +230,7 @@ SGLang 用 disaggregation_mode 指定 prefill 或 decode，传输后端默认 mo
 
 ![PD 的核心难点相同：KV 归谁、何时释放](assets/15-pd-disagg/fig-06.svg)
 
-# 第 3 章 源码走读：一条请求穿过 P 和 D 的 18 个落脚点
+## 第 3 章 源码走读：一条请求穿过 P 和 D 的 18 个落脚点
 
 按一条请求的生命周期排：router 选对、塞 bootstrap 字段。P 侧建 sender、改 max_new_tokens、等 D 报到。D 侧建 receiver、算预算、分槽位。P 侧按 chunk 发送，传输引擎合段、切描述符。两侧 poll 状态、判超时。D 把第一个 token 并进 running batch。最后是启动时的参数改写和线程池。行号都对应主干 8fabf5e。
 
@@ -259,13 +259,13 @@ SGLang 用 disaggregation_mode 指定 prefill 或 decode，传输后端默认 mo
 
 重点看 8 号预算的每一项减的是什么，D 侧的准入问题都出在这里。第二遍顺着 10 到 14 看数据面，拿 4.1 节的数对照：一条请求被切成几段、每段几个描述符、什么时候走 slice。监控指标在 [metrics_collector.py:582](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/observability/metrics_collector.py#L582)（各队列的请求数）和 [:637](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/observability/metrics_collector.py#L637)（传输速度和延迟的直方图），第 5 章的排障都靠它们。
 
-# 第 4 章 实验：在 CPU 上把 PD 分离算一遍
+## 第 4 章 实验：在 CPU 上把 PD 分离算一遍
 
 配套目录有两个脚本。pd_sim.py 管数据面和调度：每 rank 的 KV 字节、四种链路的整段耗时和流水后的尾巴、描述符计数、P:D 配比、合并部署和 1P1D 的事件模拟、D 侧准入预算、一条请求的发送边界和两种分配策略。resolve_sim.py 管配置：参数解析链和传输线程池。
 
 从源码移植的部分是准入预算、发送边界、staging 格子、页下标合段、rank 映射、KVPoll 取 MIN、参数改写和线程池公式，这些和代码逐行对得上；估算的部分是计算时间（沿用 [SGL-02｜上手｜推理账本：显存、KV 与 Roofline](./02-ledger.md) 的账本，MFU 50%）、链路带宽和每个描述符的固定开销，4.7 节讲怎么用真机的数替换。合并部署的对照组复用 06-chunked-prefill 的调度器。
 
-## 4.1 搬多少字节，露出多少时间
+### 4.1 搬多少字节，露出多少时间
 
 ```bash
 cd zero-to-sglang/15-pd-disagg
@@ -306,7 +306,7 @@ python3 pd_sim.py
 
 第三张表说的是另一种开销。字节相同，描述符数可以差四千倍。need_sort 那两行是同一个分配器在同样的请求流下跑了一阵的结果，排序让段数从 71 降到 18。slice 那一行的 262,144 个描述符和固定开销一相乘，0.2 µs 时 52 ms，是字节本身的八倍；Mooncake 和 NIXL 每个描述符的真实开销取决于网卡、驱动和批量提交的方式，4.7 节教怎么测。staging 把它变回每个 chunk 一次大块传输，代价是 P 侧多一块暂存显存和一次 gather 的 kernel。
 
-## 4.2 P 和 D 配几比几
+### 4.2 P 和 D 配几比几
 
 ```bash
 python3 pd_sim.py --scenario ratio
@@ -327,7 +327,7 @@ D 并发一列是两个约束取小的结果。聊天的 233 是 TPOT 50 ms 卡�
 
 这张表的用法是把自己的输入输出分布和 SLO 带进去，看 P:D 落在哪，再看 PD/合并那一列是否大于 1。小于 1 的负载，要么像长上下文那样为了尾延迟付这笔钱，要么就别拆。P:D 很大时还要算整数：2.54 实际只能配成 5P2D 或 3P1D，3P1D 的 P 侧会多出一点余量，5P2D 要求 router 两侧的负载均衡都做得好。
 
-## 4.3 合并部署和 1P1D 的事件模拟
+### 4.3 合并部署和 1P1D 的事件模拟
 
 ```bash
 python3 pd_sim.py --scenario colo
@@ -356,7 +356,7 @@ Llama-3.1-8B，两张 H100：同第一种负载，链路换成 TCP
 
 第二组是不该拆的情形。全是 256 token 的短输入，prefill 本来就短，合并部署的 ITL 最大值才 32.5 ms。拆开以后所有 decode 挤在一张卡上，batch 大了一倍，ITL p50 从 9.8 涨到 14.3 ms，吞吐还少了 4%，P 卡四分之三的时间闲着。第三组只换了链路，ITL 依然好看，可短请求的 TTFT p50 变成 8 秒：长 prompt 的 KV 在 TCP 上要搬 3.6 秒，后面的短请求全在网卡上排队。PD 部署上线以后 TTFT 突然变差，先看 kv_transfer_speed_gb_s，再查是不是走了 TCP。
 
-## 4.4 D 侧拒收与队头阻塞
+### 4.4 D 侧拒收与队头阻塞
 
 ```bash
 python3 pd_sim.py --scenario admission
@@ -391,7 +391,7 @@ Llama-3.1-8B 的 decode 实例，KV 池 415,401 token，num_reserved_decode_toke
 
 第三、四段是 2.5 节说的队头阻塞和 retract 优先。线上遇到「D 显存没满、#prealloc-req 一直涨」，按这四段的顺序排：短输出的预留、waiting 队列的预留、队头有没有超长请求、retracted_queue 里有没有积压。
 
-## 4.5 一条请求的时间线
+### 4.5 一条请求的时间线
 
 ```bash
 python3 pd_sim.py --scenario timeline
@@ -425,7 +425,7 @@ Llama-3.1-70B 4×H100，输入 20000 token，P 侧 radix 命中 2000，page_size
 
 第三段是 2.7 节那组数。P 不排队时 early 只多占 1.5 秒，换 prefill_complete 不划算；P 排队 10 秒，一条 20000 token 的请求在 D 上白占 231 k token-秒，几十条这样的请求就是 D 上几十万 token 的 KV 池空转。判断用哪种策略，看的是 P 侧的排队时间分布：kv_transfer_bootstrap_ms 和 P 的 #bootstrap-req 长期偏高，再考虑 prefill_complete，同时确认 P 侧显存放得下排队请求的 KV。
 
-## 4.6 启动时的改写和失败
+### 4.6 启动时的改写和失败
 
 ```bash
 python3 resolve_sim.py
@@ -469,7 +469,7 @@ mooncake_tcp 那一行说明它只是 mooncake 加一个环境变量。prefill_c
 
 > 💡 **实验记录**：两个脚本的全部场景、命令和期望输出见 [README.md](../15-pd-disagg/README.md)，60 个边界用例见 [test_pd.py](../15-pd-disagg/test_pd.py)，包括两边页下标同时连续才合段、MLA 和非 MLA 的 rank 映射、slice 的头切片、staging 格子的切分、中间块扣尾巴和最后一块全发、命中前缀不对齐时跳过提前发送、预算里每一项的扣法、队头阻塞、retract 优先、KVPoll 取 MIN、各种参数改写和启动失败的组合。
 
-## 4.7 在真机上校准
+### 4.7 在真机上校准
 
 模拟里有三类数是估的：链路带宽、每个描述符的固定开销、计算时间。我们换成自己机器上的实测值以后，4.1 节的尾巴和 4.2 节的配比才算数。下面的命令依次在一台 8 卡机器上起 1P1D、起 router、压测、看指标，最后测异构 TP 下的传输速度。
 
@@ -512,9 +512,9 @@ kv_transfer_speed_gb_s 的中位数就是每 rank 的有效带宽，回填到 pd
 
 计算时间用不开 PD 的单实例测：单发一条 32K 的请求看 TTFT，除以 chunk 数就是一块的计算时间，和一块的搬运时间比一下，就知道自己的链路在流水里是不是瓶颈。D 的准入用日志对照 4.4 节：#prealloc-req 涨而 token usage 不高时，看 pending_prealloc_token_usage（[metrics_collector.py:649](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/observability/metrics_collector.py#L649)），它是已经在 Prealloc 队列里排着、还没分到槽位的请求要的 token 占比，这个数高说明预算被预留吃掉了，调 --num-reserved-decode-tokens 或加 D。
 
-# 第 5 章：调过的参数和踩过的坑
+## 第 5 章：调过的参数和踩过的坑
 
-## 5.1 动过的参数
+### 5.1 动过的参数
 
 | 参数 | 默认 | 管什么 | 什么时候动它 |
 |-|-|-|-|
@@ -537,7 +537,7 @@ kv_transfer_speed_gb_s 的中位数就是每 rank 的有效带宽，回填到 pd
 
 参数的完整说明见服务参数文档[[31]](https://docs.sglang.io/docs/advanced_features/server_arguments)，和整体调参的关系见调参文档[[32]](https://docs.sglang.io/docs/advanced_features/hyperparameter_tuning)。PD 的参数大多要两侧一致：传输后端、分配策略、staging、checksum 只改一侧，轻则不生效，重则启动报错或请求全部超时。改完先把两侧的命令行都放进 resolve_sim.py 跑一遍，再上机看两边启动日志里的 WARN。监控上把 P 和 D 的指标分开看板，队列长度和传输直方图的含义见可观测性文档[[33]](https://docs.sglang.io/docs/advanced_features/observability)。
 
-## 5.2 踩过的坑
+### 5.2 踩过的坑
 
 > 💡 **踩过的坑**：**我们把短输入、长输出的负载也拆了**。4.3 节第二组和 4.2 节代码补全那一行说的是同一件事：prefill 本来就短，拆开以后 decode 卡少了一半，batch 翻倍，ITL 和吞吐都变差。现在拆不拆，先看合并部署下 ITL 的 p99 和最大值，它们没问题就不拆。
 
@@ -561,7 +561,7 @@ kv_transfer_speed_gb_s 的中位数就是每 rank 的有效带宽，回填到 pd
 
 > 💡 **踩过的坑**：**只升级了一侧的版本**。P、D 的 KV 布局、aux 数据的格式、bootstrap 协议跟着版本走，混版本可能直接握手失败，也可能传过去的 KV 布局不对、输出乱码。现在升级时两侧一起换，排查乱码时开 --disaggregation-enable-kv-checksum。
 
-## 5.3 我们的看法
+### 5.3 我们的看法
 
 PD 分离被讲得最多的是 KV 传输，可在 RDMA 网络上传输很少出问题：流水以后只露出最后一块，十几毫秒，和 prefill 本身比是零头。决定 PD 部署好不好用的是两件事：D 侧的准入预算和 P:D 的配比。准入预算决定 D 的显存能不能用满、请求会不会卡在 Prealloc 队列里，配比决定拆开以后每卡的 goodput 是涨还是跌。线上排障九成的时间花在看五个队列计数和 pending_prealloc_token_usage 上，花在传输上的时间很少。
 
@@ -571,7 +571,7 @@ PD 分离往后会和 KV 缓存体系合流。Mooncake 的论文一开始就把 
 
 > 💡 **2026-12 前沿印证（MiniMax-M4 的 EPD + AFD EP16 与原地热切换）**：上面提到的三步演进在 MiniMax-M4 报告 §3.3 与 §6.4 全部给出了实测账本——多模态推理拆为 **EPD（编码-预填充-解码）** 并支持 **5–10 秒原地 P/D 热切换**；384 路由专家的解码进一步拆为 **AFD（Attention-FFN 分离）**，叠加跨微批共享专家融合与 INT8 combine，**EP16** 成为权重带宽与 combine 通信的交点（EP8 权重读取翻倍，EP32 先于算力屋顶撞通信墙）；在持续 prefill 场景下报告还揭示了 TDP 功耗墙跨算子降频效应，通过减少片外访存的能耗调优换回约 6% 延迟收益[[34]](https://arxiv.org/abs/2612.11484)。
 
-# 第 6 章：上线核对和下一步
+## 第 6 章：上线核对和下一步
 
 > 📌 **上线前逐条核对**
 > - 在合并部署下测过 ITL 的 p99 和最大值，确认有一秒级的尖峰或 DP attention 的负载不均，拆分有明确的收益；短输入长输出的负载没有拆
@@ -587,7 +587,7 @@ PD 分离往后会和 KV 缓存体系合流。Mooncake 的论文一开始就把 
 
 下一步：[SGL-16｜原理｜结构化输出与多 LoRA：约束解码和 adapter 批处理的代价](./16-structured-lora.md) 讲结构化输出与 LoRA。前面几篇关心的都是 KV 怎么存、怎么搬、怎么调度，输出是什么样的模型说了算。结构化输出要在每一步采样前用语法约束把不合法的 token 屏蔽掉，LoRA 要在同一个 batch 里给不同请求套不同的适配器。会讲 xgrammar 的 mask 怎么和采样重叠、jump forward 省了什么，以及多个 LoRA 共享一份底座时的显存和 kernel 怎么安排。
 
-# 参考文献
+## 参考文献
 
 按正文首次引用顺序编号，资料截至 2026 年 10 月底。源码以 sgl-project/sglang 主干提交 8fabf5e（2026 年 10 月 28 日）和 v0.5.22 发行版为准。
 

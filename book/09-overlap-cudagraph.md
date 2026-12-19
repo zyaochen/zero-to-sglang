@@ -10,7 +10,7 @@
 >
 > **代码**：[zero-to-sglang/09-overlap-cudagraph](../09-overlap-cudagraph)。cost.py 给一步 decode 记时间账，sim_overlap.py 用事件时间线对比普通循环和 overlap 循环并复现四个副作用，cuda_graph_sim.py 复刻捕获列表、补齐、显存分档和掉回 eager 的条件。只用标准库，几秒跑完，行号按主干 8fabf5e 核对。
 
-# 导读：结论先行
+## 导读：结论先行
 
 1. **普通循环里 GPU 每一步都在等 CPU**。GPU 算完第 N 步，CPU 才开始处理结果、调度第 N+1 步、发 kernel，这段时间 GPU 空着。qwen3-8b、H100、bs=32 时，模拟里这段空隙占 9.3%；模型越小、batch 越小，占比越大，qwen3-0.6b bs=1 时 GPU 有一半时间在等。
 2. **overlap 让调度器提前一步**。先发第 N+1 步，再处理第 N 步的结果。这个想法来自 NanoFlow，v0.4 把它做成默认行为{r("nanoflow")}。只要 CPU 这几段比 GPU 前向短，GPU 道就是满的；第一个 token 出来的时刻不变，因为推迟的只是 CPU 的处理。
@@ -24,7 +24,7 @@
 
 **📎 与系列其他文档的分工**：调度器怎么挑请求、KV 预算怎么算，见 [SGL-05｜原理｜调度器：waiting、running 与 KV 预算](./05-scheduler.md)。chunked prefill 和 mixed chunk，见 [SGL-06｜原理｜Chunked prefill：切块大小、mixed chunk 与 TTFT / ITL 的取舍](./06-chunked-prefill.md)。req_to_token 和 KV 池的 padding 行，见 [SGL-07｜原理｜内存池与页表：req_to_token、token_to_kv 与 page size](./07-memory-pool.md)。树的 checkpoint 和 release，见 [SGL-08｜原理｜RadixAttention：基数树的匹配、插入、加锁与驱逐](./08-radix-attention.md)。attention 后端怎么在图里准备元数据，留给 [SGL-10｜原理｜注意力后端：FlashInfer、FA3、Triton、TRTLLM 怎么选、怎么接进 CUDA Graph](./10-attention-backend.md)。TP 下 all-reduce 能不能捕获、DP attention 的对齐，留给 [SGL-11｜原理｜并行：TP、DP Attention、EP 怎么组合](./11-parallelism.md)。投机解码的 draft / verify 图和 spec_v2 的 overlap，留给 [SGL-13｜原理｜投机解码：EAGLE、MTP、NGRAM 怎么选、怎么调](./13-speculative.md)。two-batch overlap（把一批拆成两半让计算和通信重叠）属于 MoE 的通信优化，留给 [SGL-11｜原理｜并行：TP、DP Attention、EP 怎么组合](./11-parallelism.md)。nsys 和 torch profiler 的完整用法，留给 [SGL-18｜实战｜可观测与 profiling：从指标到 kernel](./18-observability.md)。
 
-# 第 1 章 问题：GPU 明明没满，吞吐却上不去
+## 第 1 章 问题：GPU 明明没满，吞吐却上不去
 
 线上常见的情形：
 
@@ -52,9 +52,9 @@
 | 显存预留怎么算，捕获 OOM 先动什么 | 2.10、4.7 |
 | 什么时候掉回 eager | 2.11 |
 
-# 第 2 章 原理：CPU 提前一步，kernel 一次发完
+## 第 2 章 原理：CPU 提前一步，kernel 一次发完
 
-## 2.1 一步 decode 的时间账
+### 2.1 一步 decode 的时间账
 
 一步 decode 在 CPU 和 GPU 上各有几段。GPU 上是前向：decode 是带宽瓶颈，前向时间约等于权重和 KV 的字节数除以显存带宽，[SGL-02｜上手｜推理账本：显存、KV 与 Roofline](./02-ledger.md) 用 Roofline 算过。
 
@@ -64,7 +64,7 @@ cost.py 按这几段给了一套估算。qwen3-8b、H100、bs=32、开 CUDA Grap
 
 这张账里最重要的是比值。GPU 前向在带宽瓶颈区几乎不随 bs 涨，qwen3-8b 从 bs=9 到 bs=12 只多 0.18 ms；CPU 的调度和结果处理每条请求都有一份，随 bs 线性涨。所以模型越小、TP 越大（每张卡上的前向越短），CPU 开销的占比越高。v0.4 博客说 overlap 对小模型和大 TP 收益最大，就是这个原因{r("blog_v04")}。
 
-## 2.2 普通循环和 overlap 循环
+### 2.2 普通循环和 overlap 循环
 
 普通循环在 [scheduler.py:2028 event_loop_normal](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler.py#L2028)，顺序很直接：收请求，挑下一批，run_batch 发出去，process_batch_result 处理结果，然后下一轮。run_batch 是异步的，kernel 发出去就返回；process_batch_result 里第一件事是 copy_done.synchronize()[（batch_result_processor.py:268）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler_components/batch_result_processor.py#L268)，CPU 在这里阻塞，直到 GPU 算完、token 拷回来。阻塞结束以后的结果处理，加上下一轮的调度和发 kernel，GPU 全程空着。
 
@@ -76,7 +76,7 @@ overlap 循环在 [scheduler.py:2064 event_loop_overlap](https://github.com/sgl-
 
 overlap 默认开启，--disable-overlap-schedule 关掉[（fields/schedule.py:193）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/schedule.py#L193)。有几种情况会被自动关掉：流水线并行（pp_size 大于 1）[（overrides.py:1625）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/overrides.py#L1625)，Mamba 混合模型用不带额外缓冲的前缀缓存策略[（:478）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/overrides.py#L478)，embedding 模型开了 sparse head，CPU 和 MPS 设备。启动日志里会打 warning，看到吞吐比预期低时先确认 overlap 有没有真的开着。
 
-## 2.3 下一步的输入在 GPU 上接力：FutureMap
+### 2.3 下一步的输入在 GPU 上接力：FutureMap
 
 提前一步带来的第一个问题：调度第 N+1 步时，第 N 步还在 GPU 上算，采样出的 token 还没回到 CPU。decode 的 input_ids 就是上一步的输出，CPU 上没有。
 
@@ -92,7 +92,7 @@ FutureMap 的 slot 0 是特意留的。req_to_token 池在分配时多开一行[
 
 上图上半是三条流在两步之间的依赖，下半是 FutureMap 的槽位和两个反例。左下的红框是补齐行不清尾巴的后果：真实 bs=3 补到 4，第 4 行的 req_pool_indices 还是上一批留下的 5，而 slot 5 刚分给了新请求 E，补齐行把垃圾 token 写进去，E 的下一步输入从 667 变成 536，没有任何报错。
 
-## 2.4 已经结束的请求还会被排进下一步
+### 2.4 已经结束的请求还会被排进下一步
 
 第二个问题：调度第 N+1 步时，第 N 步的结果没处理，调度器不知道哪些请求在第 N 步已经结束了。不做处理的话，这些请求会被排进第 N+1 步，多算一行、多占一个 KV 槽位，结果处理时再被丢掉[（batch_result_processor.py:1022）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler_components/batch_result_processor.py#L1022)。
 
@@ -106,7 +106,7 @@ overlap 循环一开始就把 enable_skip_finishing_decode 置成 True。调度�
 
 SGLang 靠结果处理时跳过 finished() 和 is_retracted 的请求，并把槽位归还集中在 release_kv_cache 一处。[SGL-08｜原理｜RadixAttention：基数树的匹配、插入、加锁与驱逐](./08-radix-attention.md) 讲过的 SGLANG_CHECK_KV_PAGE_INVARIANTS 就能抓这类问题。
 
-## 2.5 三条流和 WAR barrier
+### 2.5 三条流和 WAR barrier
 
 overlap 下 GPU 上有三条流。schedule_stream 是调度器的默认流，下一步的 H2D 拷贝、往 req_to_token、out_cache_loc 这类共享缓冲里写，都在它上面。forward_stream 跑前向，开头先 wait_stream(schedule_stream)，保证读到的是调度器写好的数据{src(SCH, 4737, "（scheduler.py:4737）")}。copy_stream 等前向写完 next_token_ids 再做 D2H，记 copy_done 事件；前向流从不等它，它是一条叶子流。
 
@@ -116,7 +116,7 @@ overlap 下 GPU 上有三条流。schedule_stream 是调度器的默认流，下
 
 两种屏障的差别在空泡。粗粒度屏障让下一步的准备排在整个前向之后，下一步前向又要等这段准备，每步多一个准备时间的空泡；事件屏障只等前向开头那一小段，准备和本步前向重叠。实验里粗粒度屏障的空泡在 0.2% 到 2.5% 之间，小模型小 batch 最明显；事件屏障是 0。正常情况下 CPU 发得没那么快，不加屏障也很少撞上；但只要有一次 CPU 跑在 GPU 前面（小模型、GPU 被别的流拖住），就会写坏还在读的元数据，症状是偶发乱码，很难复现。SGLANG_FORCE_COARSE_WAR_BARRIER=1 可以强制退回粗粒度，怀疑屏障有问题时拿来对照。
 
-## 2.6 连续 prefill：要不要先处理第一批
+### 2.6 连续 prefill：要不要先处理第一批
 
 overlap 下第 N 批的结果要等第 N+1 批的 kernel 全部发出去才处理。decode 时发 kernel 是一次 replay，可以忽略；prefill 默认走 breakable graph，在注意力处断开，启动开销比 full graph 大得多。两批 prefill 背靠背时，第一批的首 token 要等第二批的 kernel 发完才能返回。
 
@@ -124,7 +124,7 @@ overlap 下第 N 批的结果要等第 N+1 批的 kernel 全部发出去才处�
 
 实验 4.3 量了一下这个取舍。qwen3-0.6b、两批各 128 token 时，第一批 TTFT 从 5.48 ms 降到 3.09 ms，省 2.39 ms，正好是第二批 eager 发 kernel 的时间；到 2048 token 只省 0.44 ms，8192 token 时第一批的 GPU 时间已经比发第二批长，省不了。qwen3-8b 只有 128 token 时省 0.29 ms，再长就是 0。代价是两批总时长多 0.02 到 0.17 ms。结论：只有小模型、短 prompt、对 TTFT 极敏感的场景值得开。
 
-## 2.7 CUDA Graph 省掉的是什么
+### 2.7 CUDA Graph 省掉的是什么
 
 eager 模式下每个 kernel 都要 CPU 调一次 cudaLaunchKernel，每次几微秒。NVIDIA 的博客在 V100 上做过一个干净的实验：20 个 2.9 µs 的小 kernel 跑 1000 步，每个 kernel 后同步时平均 9.6 µs，开销 6.7 µs。每步只同步一次、kernel 连发时 3.8 µs，开销 0.9 µs。捕获成 CUDA Graph 后 3.4 µs，开销 0.5 µs[[3]](https://developer.nvidia.com/blog/cuda-graphs/)。连发能把启动藏在前一个 kernel 后面，前提是 kernel 比启动长；graph 进一步省掉的是每个 kernel 的 CPU 发射。
 
@@ -136,7 +136,7 @@ CUDA Graph 的代价是形状和地址都要固定。PyTorch 的博客讲得很�
 
 SGLang 的 decode 默认用 full graph，整步前向一张图；prefill 默认用 breakable graph，在注意力处断开，因为 prefill 的 token 数和序列长度变化太大。捕获在 [full_cuda_graph_backend.py:127 capture_session](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py#L127)：所有图共享一个全局内存池，每个 bs 捕获前跑两遍 warmup[（:159）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py#L159)。捕获期间默认冻结 Python GC 加速捕获[（decode_cuda_graph_runner.py:1325）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py#L1325)，--enable-cudagraph-gc 可以打开。
 
-## 2.8 捕获档位与真实 bs 补齐
+### 2.8 捕获档位与真实 bs 补齐
 
 图的形状固定，batch size 也固定。SGLang 事先捕获一组 bs，运行时真实 bs 向上补到最近的那个。列表由 [cuda_graph_hook.py:500 generate_decode_cuda_graph_batch_sizes](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/cuda_graph_hook.py#L500) 生成，有三条分支：
 
@@ -156,7 +156,7 @@ req_to_token 池比 max_bs 小时（比如 --max-running-requests 50），列表
 
 13.5% 的补齐行听着多，但 decode 是带宽瓶颈：qwen3-8b bs=9 和 bs=12 的 GPU 时间是 6.57 ms 和 6.75 ms，几乎一样。补齐行指向 slot 0、seq_len 填 1，只多读一行 KV。补齐的成本主要在桶数上：每个桶一张图，捕获时间和图占的显存都跟着桶数涨。所以普通列表在小 bs 段故意稀疏，关补齐只在 bs 很小、对 ITL 极敏感的场景用。
 
-## 2.9 补齐的行写到哪里
+### 2.9 补齐的行写到哪里
 
 补齐的行也会完整跑一遍前向：读 KV、写 KV、采样、把 next token 写进 FutureMap。它们读写的位置由静态缓冲尾部的值决定。上一次 replay 如果是更大的 batch，尾部还留着那时的 req_pool_indices、out_cache_loc、seq_lens。[cuda_graph_buffer_registry.py:106 PaddingPolicy](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/model_executor/cuda_graph_buffer_registry.py#L106) 给每个静态缓冲规定了尾部怎么处理：
 
@@ -170,7 +170,7 @@ req_to_token 池比 max_bs 小时（比如 --max-running-requests 50），列表
 
 前两行的后果都不会报错，只是输出变怪。实验 4.5 复现了 req_pool_indices 那一条。自己写模型或者 attention 后端、往图里加新的静态缓冲时，要在 registry 里给它一个策略；默认不清尾巴的话，bs 正好等于桶时一切正常，其他 bs 偶发乱码，这是最难查的一类 bug。
 
-## 2.10 显存预留：大头在激活
+### 2.10 显存预留：大头在激活
 
 mem_fraction_static 决定权重加 KV 池能用多少显存，剩下的留给激活、图和其他。没手动给时，[memory_hook.py:281](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/memory_hook.py#L281) 先按显存分档定 chunked_prefill_size 和 decode max_bs[（:89-170）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/memory_hook.py#L89)，再算一个预留量：
 
@@ -196,13 +196,13 @@ decode 图的 2 MiB 和 prefill 图的 8 MiB 在 [reserve_for_graph_mb（:357）
 
 捕获失败时，SGLang 的报错给三条建议[（runner_backend_utils/\_\_init\_\_.py:14）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/model_executor/runner_backend_utils/__init__.py#L14)：mem-fraction-static 降到 0.8 或 0.7，--cuda-graph-max-bs-decode 降到 16，或者关掉 decode 图（注明性能损失巨大）。按上面的账，前两条的效果差很多：降 mem_fraction_static 直接让出几个 GB，降 max_bs 只省几百 MB。OOM 时先降 mem_fraction_static。
 
-## 2.11 什么时候掉回 eager
+### 2.11 什么时候掉回 eager
 
 每次 decode 前 [decode_cuda_graph_runner.py:877 can_run_graph](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py#L877) 判断这一批能不能 replay。不能的情况有：请求带了 replace_embeds（自带 embedding 覆盖，每条请求不一样，图里没有这条路径）。投机解码时这批的每请求 token 数和捕获宽度不一致。bs 超过最大桶。关了补齐又没有完全相等的那张图。DP attention 下按所有 rank 里最大的 bs 判断。
 
 掉回 eager 时，日志 Decode batch 那一行的 cuda graph 字段打 False[（metrics_reporter.py:1040）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler_components/metrics_reporter.py#L1040)。线上看到它频繁为 False，先查 #running-req 是否经常超过 max_bs，超了就调大 --cuda-graph-max-bs-decode，同时按 2.10 节算一下显存。qwen3-0.6b 掉回 eager 时每步多 2.39 ms 的 kernel 发射，而 GPU 只要 0.52 ms，ITL 直接翻几倍；qwen3-8b 的启动大部分被前向盖住，影响小得多。
 
-## 2.12 对照：mini-sglang 的实现
+### 2.12 对照：mini-sglang 的实现
 
 mini-sglang 用不到 300 行把同样的结构写了一遍，适合对照读[[5]](https://github.com/sgl-project/mini-sglang)。overlap_loop[（scheduler.py:83）](https://github.com/sgl-project/mini-sglang/blob/main/python/minisgl/scheduler/scheduler.py#L83) 和 SGLang 的顺序一样：收消息，调度下一批，在 engine 流上 wait_stream 后发出去，然后 \_process_last_data 处理上一批。
 
@@ -210,7 +210,7 @@ mini-sglang 用不到 300 行把同样的结构写了一遍，适合对照读[[5
 
 差别在细节上。mini-sglang 没有在途结束的提前剔除，靠 \_process_last_data 跳过第二次释放避免重复归还。没有 WAR barrier 的细分，engine 流整体等调度流。捕获列表是 [1, 2, 4] 加 8 的倍数[（engine/graph.py:49）](https://github.com/sgl-project/mini-sglang/blob/main/python/minisgl/engine/graph.py#L49)，低并发时补齐浪费 17.3%，比 SGLang 的普通列表还高。SGLang 多出来的那些代码，都是在处理上面几节讲的边界情况。
 
-## 2.13 vLLM 的做法
+### 2.13 vLLM 的做法
 
 vLLM 的 CUDA Graph 和 torch.compile 绑在一起。CUDAGraphMode 有 NONE、PIECEWISE、FULL、FULL_DECODE_ONLY 和 FULL_AND_PIECEWISE 五种，v1 默认 FULL_AND_PIECEWISE：纯 decode 批走整图，含 prefill 的混合批走分段图，分段点在注意力算子处，注意力本身 eager 执行[[7]](https://docs.vllm.ai/en/latest/design/cuda_graphs.html)[[8]](https://docs.vllm.ai/en/latest/design/torch_compile.html)。
 
@@ -227,7 +227,7 @@ vLLM 的 CUDA Graph 和 torch.compile 绑在一起。CUDAGraphMode 有 NONE、PI
 
 ![分段图对双图：混合批要不要进 CUDA Graph](assets/09-overlap-cudagraph/fig-04.svg)
 
-# 第 3 章 源码走读：一步 decode 从调度到图 replay 的 18 个落脚点
+## 第 3 章 源码走读：一步 decode 从调度到图 replay 的 18 个落脚点
 
 按启动时的配置、运行时一步的先后顺序排列，路径相对 python/sglang/srt/。
 
@@ -252,11 +252,11 @@ vLLM 的 CUDA Graph 和 torch.compile 绑在一起。CUDAGraphMode 有 NONE、PI
 | 17 | [scheduler.py:2015](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler.py#L2015) | \_apply_war_barrier：等事件，没有就 wait_stream |
 | 18 | [scheduler_components/batch_result_processor.py:268](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler_components/batch_result_processor.py#L268) | copy_done.synchronize()，CPU 唯一阻塞的地方；:1022 跳过已结束的请求 |
 
-# 第 4 章 实验：在 CPU 上看 GPU 空在哪里
+## 第 4 章 实验：在 CPU 上看 GPU 空在哪里
 
 实验都在 CPU 上跑，只用标准库。时间来自 cost.py 的粗估模型，CPU 各项是假设值；数字用来看趋势和量级，具体倍数以自己机器上的实测为准。
 
-## 4.1 普通循环和 overlap 的时间线
+### 4.1 普通循环和 overlap 的时间线
 
 ```bash
 cd zero-to-sglang/09-overlap-cudagraph
@@ -280,7 +280,7 @@ python3 sim_overlap.py
 
 普通循环每一步的 GPU 空隙是「D2H + 结果处理 + 调度 + replay」，0.02 + 0.41 + 0.38 + 0.08 = 0.89 ms，正好是 8.83 − 7.95。overlap 把这 0.89 ms 全部藏进了下一步的前向，步长等于 GPU 前向。CPU 道上 W 占了大部分：CPU 其实很闲，它在等 GPU。
 
-## 4.2 什么时候 overlap 赚得多
+### 4.2 什么时候 overlap 赚得多
 
 ```bash
 python3 sim_overlap.py --scenario sweep
@@ -303,7 +303,7 @@ python3 sim_overlap.py --scenario sweep
 
 三条规律。第一条，eager 下发 kernel 比 GPU 前向还慢时（qwen3-0.6b bs 1 和 16），overlap 几乎没用，GPU 81% 的时间在等下一个 kernel，要先开 CUDA Graph。第二条，开了 graph 以后 overlap 在所有配置上都把 GPU 空转压到 0，两者叠加才能让 GPU 持续满载。第三条，8B 和 70B 上 bs 越大 overlap 越赚，因为 CPU 开销随 bs 线性涨，GPU 前向在带宽瓶颈区涨得慢；70B TP8 比 TP4 赚得多，因为每张卡上的前向更短。这和 v0.4 博客「小模型、大 TP 收益最大」的结论同向。
 
-## 4.3 连续 prefill
+### 4.3 连续 prefill
 
 ```bash
 python3 sim_overlap.py --scenario prefill
@@ -321,7 +321,7 @@ python3 sim_overlap.py --scenario prefill
 
 「开」是 overlap 照常，「关」是设了 SGLANG_DISABLE_CONSECUTIVE_PREFILL_OVERLAP。P1 的 GPU 时间比发 P2 的 kernel 长时，这段启动被藏住，两边 TTFT 一样；P1 很短时，TTFT 被 P2 的启动拖长，差值就是 eager 发一遍 kernel 的 2.39 ms。prefill 在主干上走 breakable graph，实际启动开销介于 eager 和 full graph 之间，真实差值会比这里小。
 
-## 4.4 在途结束的请求
+### 4.4 在途结束的请求
 
 ```bash
 python3 sim_overlap.py --scenario finishing
@@ -345,7 +345,7 @@ python3 sim_overlap.py --scenario finishing
 
 白算的行数不到 0.4%，对吞吐影响很小；真正要防的是重复释放，一次就会让两条请求共用同一个 KV 槽位。压测时用带 ignore_eos 的 random 数据集，看到的是剔除机制的最好情况；线上对话负载大部分靠 EOS 结束，剔不掉。
 
-## 4.5 FutureMap relay 和补齐行
+### 4.5 FutureMap relay 和补齐行
 
 ```bash
 python3 sim_overlap.py --scenario relay
@@ -369,7 +369,7 @@ python3 cuda_graph_sim.py --scenario padding
 
 玩具模型的下一个 token 只取决于上一个 token 和请求编号，所以错一步马上能看出来。第二段的场景是：上一批的第 4 行属于请求 D，D 结束后 slot 5 立刻分给了新请求 E；这一批 bs=3 补到 4，如果 req_pool_indices 的尾巴不清，补齐行还指着 slot 5，它算出的垃圾 token 覆盖了 E 刚写进去的正确 token。
 
-## 4.6 捕获列表和补齐浪费
+### 4.6 捕获列表和补齐浪费
 
 ```bash
 python3 cuda_graph_sim.py
@@ -395,7 +395,7 @@ python3 cuda_graph_sim.py --scenario waste
 
 DP attention 下 bs=1、2 被过滤掉了：只有 1 条请求时也要补到 4。低并发服务如果开了 DP attention，补齐浪费会比这里的 13.5% 更高。
 
-## 4.7 各 GPU 的默认值
+### 4.7 各 GPU 的默认值
 
 ```bash
 python3 cuda_graph_sim.py --scenario defaults
@@ -420,7 +420,7 @@ python3 cuda_graph_sim.py --scenario defaults
 
 > 💡 **实验记录**：各场景都跑了一遍，又做了三个改动：在 cost.py 里把 qwen3-8b 的 sched_per_req_us 翻倍，看 overlap 在 bs=256 时还能不能让 GPU 保持满载。在 cuda_graph_sim.py 里给 decode_bs 加一个 mode，在 1 到 16 段每个 bs 都捕获，算出低并发下的浪费和桶数。在 sim_overlap.py 的 scenario_relay 里把 ZERO 换成 stale，再把 live 里 slot 5 改成 slot 6，看 E 还会不会被写坏。命令和期望输出见 [README.md](../09-overlap-cudagraph/README.md)，边界用例见 [test_overlap.py](../09-overlap-cudagraph/test_overlap.py)。
 
-## 4.8 在真机上校准
+### 4.8 在真机上校准
 
 模拟里 CPU 那几项是假设值。在自己的机器上量，用 SGLang 文档推荐的 nsys 参数[[9]](https://docs.sglang.io/docs/developer_guide/benchmark_and_profiling)：
 
@@ -443,9 +443,9 @@ python3 -m sglang.bench_serving --backend sglang --dataset-name random \
 
 第 4 步的参数就是 v0.4 博客对比 overlap 时用的那一组（Llama-3.2-3B，500 条，输入 4096、输出 2048）[[1]](https://www.lmsys.org/blog/2024-12-04-sglang-v0-4/)。看 nsys 时盯两处：GPU 行上 decode 步之间的空隙，CPU 行上 run_batch 之外的时间。--cuda-graph-trace=node 让图里的每个 kernel 单独显示，不加的话一次 replay 只是一个大块。量到的 kernel 数和每个 kernel 的发射时间，填回 cost.py 的 kernels_per_layer 和 op_us。
 
-# 第 5 章：调过的参数和踩过的坑
+## 第 5 章：调过的参数和踩过的坑
 
-## 5.1 动过的参数
+### 5.1 动过的参数
 
 | 参数 | 默认 | 管什么 | 什么时候动它 |
 |-|-|-|-|
@@ -466,7 +466,7 @@ python3 -m sglang.bench_serving --backend sglang --dataset-name random \
 
 参数的完整说明见 SGLang 文档的 Server Arguments 一页[[10]](https://docs.sglang.io/docs/advanced_features/server_arguments)。--disable-cuda-graph 在主干上已经废弃，只保留了命令行入口，等价于把 decode 和 prefill 的后端都设成 disabled；新脚本里用 --cuda-graph-backend-decode disabled 或 --disable-decode-cuda-graph。调参的整体顺序见文档的 Hyperparameter Tuning 一页[[11]](https://docs.sglang.io/docs/advanced_features/hyperparameter_tuning)，这一篇只管 overlap 和图。
 
-## 5.2 踩过的坑
+### 5.2 踩过的坑
 
 > 💡 **踩过的坑**：我们以为 overlap 能救一切 CPU 开销。它只藏调度和结果处理，藏不住 eager 下的 kernel 发射。小模型小 bs 时如果 cuda graph 字段是 False，得先把图开起来，overlap 的效果才出得来。
 
@@ -482,7 +482,7 @@ python3 -m sglang.bench_serving --backend sglang --dataset-name random \
 
 > 💡 **踩过的坑**：我们设了 --num-continuous-decode-steps 想减少调度次数。主干上这个参数没有任何地方读，设多少都一样。overlap 已经把调度藏在前向后面了，连续多步 decode 的收益本来也不大。
 
-## 5.3 我们的看法
+### 5.3 我们的看法
 
 overlap 和 CUDA Graph 解决的是同一个问题的两半：GPU 越来越快，Python 写的调度器和逐个发射的 kernel 跟不上。H100 上 8B 模型一步 decode 只要几毫秒，Python 处理 32 条请求的结果就要几百微秒，这个比例在 B200 上只会更差。常说的「CPU 成了新瓶颈」，在 SGLang 里的对应解法就是这两件事。
 
@@ -490,7 +490,7 @@ overlap 和 CUDA Graph 解决的是同一个问题的两半：GPU 越来越快�
 
 往后看，CPU 开销还会继续往 GPU 上挪。spec_v2 已经让投机解码的 draft 和 verify 也走 overlap。FutureMap 从只存 token 扩到存 seq_lens、置信度、top-k。Orca 提出 iteration-level 调度时[[12]](https://www.usenix.org/conference/osdi22/presentation/yu)，每步都要回到 CPU 做决定，现在的方向是让 GPU 自己多跑几步，CPU 只在必要时介入。读懂这一篇的几个机制，再看这些新特性就容易得多。
 
-# 第 6 章：上线核对和下一步
+## 第 6 章：上线核对和下一步
 
 > 📌 **上线前逐条核对**
 > - 在启动日志里确认过 overlap 没有被自动关掉（PP、Mamba no_buffer、sparse head 等会关）
@@ -506,7 +506,7 @@ overlap 和 CUDA Graph 解决的是同一个问题的两半：GPU 越来越快�
 
 下一步：[SGL-10｜原理｜注意力后端：FlashInfer、FA3、Triton、TRTLLM 怎么选、怎么接进 CUDA Graph](./10-attention-backend.md) 讲注意力后端。这一篇反复提到图里「准备注意力元数据」的那一小段，就是后端的 init_forward_metadata；FlashInfer、FA3、Triton、TRTLLM、FlashMLA 各自怎么准备元数据、怎么支持 CUDA Graph、适合什么硬件和模型，是下一篇的内容。
 
-# 参考文献
+## 参考文献
 
 按正文首次引用顺序编号，资料截至 2026 年 10 月底。源码以 sgl-project/sglang 主干提交 8fabf5e（2026 年 10 月 28 日）和 v0.5.22 发行版为准。
 

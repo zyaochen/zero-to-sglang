@@ -12,7 +12,7 @@
 >
 > **代码**：[zero-to-sglang/11-parallelism](../11-parallelism)。sim_parallel.py 重写并行参数解析，逐层累加每卡显存、KV 容量和通信字节。eplb_sim.py 是 EPLB 的纯 Python 移植，和 deepseek-ai/EPLB README 的例子逐位一致。tbo_sim.py 移植 TBO 的切分逻辑，用屋顶线模型估开关得失。只用标准库，几秒跑完，行号按主干 8fabf5e 核对。
 
-# 导读：结论先行
+## 导读：结论先行
 
 1. **所有并行维度都从 tp 推出来。**--tp 是总卡数（单个 DP 组内），attn_tp = tp ÷ attn_dp ÷ attn_cp，moe_tp = tp ÷ ep ÷ moe_dp。DP Attention 和 EP 不额外加卡，只改变同一组卡上注意力和 MoE 各自怎么切。
 2. **MLA 在 TP 下 KV 会复制**。MLA 每层每 token 只存一份 576 维的 latent，不分头，切 TP 时每张卡都要存完整的一份。TP8 等于 KV 存 8 遍，整组只挂得住 500k token。DP Attention 让每张卡跑完整的注意力、各管各的请求，KV 不复制，容量乘 5 倍以上。
@@ -26,7 +26,7 @@
 
 **📎 与系列其他文档的分工**：本篇讲 TP、DP Attention、EP 三种切法怎么组合，MoE 路由和集合通信只讲到能算通信量为止。KV 池的大小怎么从显存推出来，见 [SGL-07｜原理｜内存池与页表：req_to_token、token_to_kv 与 page size](./07-memory-pool.md)。CUDA Graph 的捕获和补齐，见 [SGL-09｜原理｜Overlap 调度与 CUDA Graph：把 CPU 开销藏到 GPU 后面](./09-overlap-cudagraph.md)。注意力后端在每卡头数变化后怎么选，见 [SGL-10｜原理｜注意力后端：FlashInfer、FA3、Triton、TRTLLM 怎么选、怎么接进 CUDA Graph](./10-attention-backend.md)。FP8 块量化本身，留给 [SGL-12｜原理｜量化：FP8、INT4 与 KV 量化怎么选](./12-quantization.md)。PD 分离的 KV 传输和调度，留给 [SGL-15｜原理｜PD 分离：prefill 和 decode 拆到两组卡上](./15-pd-disagg.md)。多机部署、路由器和 RL rollout，留给 [SGL-19｜实战｜集群与 RL rollout：路由、权重同步与长尾](./19-cluster-rl.md)。
 
-# 第 1 章 问题：同样 8 张卡，切法不同差出几倍
+## 第 1 章 问题：同样 8 张卡，切法不同差出几倍
 
 线上常见的情形：
 
@@ -55,9 +55,9 @@
 | TBO 怎么切、什么时候赚 | 2.11、4.10、4.11 |
 | 单机、多机、PD 分离各用什么组合 | 2.12、2.13 |
 
-# 第 2 章 原理：三种并行的切分方式与显存通信账
+## 第 2 章 原理：三种并行的切分方式与显存通信账
 
-## 2.1 并行维度：一切从 tp 推出来
+### 2.1 并行维度：一切从 tp 推出来
 
 Megatron-LM 的张量并行把注意力按头切、MLP 第一个矩阵按列切、第二个按行切，每个 Transformer 块前向只需要两次 all-reduce[[2]](https://arxiv.org/abs/1909.08053)。SGLang 的 --tp 就是这个意思，但它在 SGLang 里还多了一层含义：它是单个 DP 组内的总卡数，后面所有维度都在这个数里再划分。参数定义在 fields/parallel.py：tp_size[（:45）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/parallel.py#L45)、dp_size（:73）、attn_dp_size（:81）、attn_cp_size（:104）、moe_dp_size（:112）、ep_size（:281）、moe_dense_tp_size（:289）。
 
@@ -85,7 +85,7 @@ moe_tp_rank = tp_rank % (tp // moe_dp // ep)
 
 --enable-dp-attention 是旧写法，等价于 attn_dp_size 等于 tp，源码标了 2026-12-31 之后删除[（parallel.py:192）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/parallel.py#L192)，新命令统一写 --attn-dp-size。
 
-## 2.2 校验：哪些组合会被拒绝
+### 2.2 校验：哪些组合会被拒绝
 
 参数解析阶段有几条硬约束，违反就直接报错，不会悄悄改：
 
@@ -98,7 +98,7 @@ moe_tp_rank = tp_rank % (tp // moe_dp // ep)
 
 还有两条是软调整，开了 DP Attention 会自动生效[（parallel_hook.py:314-331）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/parallel_hook.py#L314)：schedule_conservativeness 乘 0.3，调度器更敢往批里塞请求；chunked_prefill_size 除以 attn_dp，因为 DP Attention 下每个 rank 的 chunk 会在 FFN 前被拼起来，单个 rank 的 chunk 不缩小，拼完的批会撑爆激活显存。第 1 章那条「开了 DP Attention 后长 prompt 的 TTFT 变长」就是这个除法造成的，需要的话手动把 --chunked-prefill-size 写回去。
 
-## 2.3 显存账：MLA 的 KV 在 TP 下复制
+### 2.3 显存账：MLA 的 KV 在 TP 下复制
 
 每卡显存 = 权重 + KV 池 + 激活和 CUDA Graph 预留。权重按模块累加：注意力按 attn_tp 切，稠密 MLP 按 moe_dense_tp 切，共享专家在 a2a 下不切，路由专家按 moe_tp 和 ep 切，embedding 和 lm_head 按 attn_tp 或 tp 切。sim_parallel.py 按 DeepSeek-V3 的结构逐层累加，得到 670.9B 参数，和官方的 671B 对得上[[4]](https://arxiv.org/abs/2412.19437)。
 
@@ -112,7 +112,7 @@ SGLang Cookbook 的 DeepSeek-V3 页面把 --tp 8 --attn-dp-size 8 列为高吞�
 
 ![MLA 的 KV 在 TP 下每卡一份，DP attention 用多复制权重换回 KV 容量](assets/11-parallelism/fig-02.svg)
 
-## 2.4 FP8 块量化的整除和稠密层的最优 TP
+### 2.4 FP8 块量化的整除和稠密层的最优 TP
 
 DeepSeek-V3 和 Qwen3 的 FP8 权重用 128 × 128 的块量化，每个块一个缩放因子[[4]](https://arxiv.org/abs/2412.19437)。切 TP 后每张卡上的输出维（列切）或输入维（行切）必须是 128 的倍数，不然一个缩放块会被劈到两张卡上。fp8.py 在加载时检查这一点，不满足就报 not divisible by weight quantization block_n = 128[（fp8.py:591-609）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/quantization/fp8.py#L591)。
 
@@ -124,7 +124,7 @@ Qwen3-235B-A22B 的专家中间维是 1536，TP8 时切到 192，不是 128 的�
 
 模型代码里这条路径对应 mlp_parallel_group 设成 replicated[（deepseek_v2.py:2676）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/models/deepseek_v2.py#L2676)。lm_head 同理，--enable-dp-lm-head 让它按注意力 TP 组切[（deepseek_v2.py:3307）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/models/deepseek_v2.py#L3307)，DP Attention 下就是每卡一份完整的 lm_head，省掉一次跨 DP 的 gather。
 
-## 2.5 每层通信字节：三种形状
+### 2.5 每层通信字节：三种形状
 
 以 DeepSeek-V3 一个 MoE 层、每卡 128 个 decode token、BF16 激活为例，每卡要发多少字节：
 
@@ -136,7 +136,7 @@ DeepEP 的字节数有一个特点：它和 EP 规模无关。EP8 和 EP72 每�
 
 GShard 最早把「按专家分卡、token 用 all-to-all 收发」做成了标准做法[[9]](https://arxiv.org/abs/2006.16668)，Switch Transformer 讨论了容量因子和负载均衡损失[[10]](https://arxiv.org/abs/2101.03961)。推理场景下没有容量因子丢 token 这回事，热专家只会让对应的卡变慢，这就是 2.8 节 EPLB 要解决的问题。
 
-## 2.6 DP gather 的两种补齐：MAX_LEN 和 SUM_LEN
+### 2.6 DP gather 的两种补齐：MAX_LEN 和 SUM_LEN
 
 ![DP attention 进 FFN 前把各卡 token 拼起来，MAX_LEN 和 SUM_LEN 选一个](assets/11-parallelism/fig-03.svg)
 
@@ -152,7 +152,7 @@ get_dp_padding_mode 的判断顺序[（dp_attention.py:163）](https://github.co
 
 上图右下角三个格子和直觉相反：均匀的小 decode 批走 SUM_LEN，因为它塞得进 custom AR。有一张卡空闲反而走 MAX_LEN，因为 custom AR 不接受空 rank。开了投机解码固定走 MAX_LEN，因为 verify 批的形状要稳定，才能被 CUDA Graph 录进去。这也是为什么 DP Attention 下所有 rank 都必须同步前向：哪怕某个 rank 没有请求，也要跑一次 idle 批参与通信，utils/common.py 里的 require_mlp_sync 管的就是这件事{src(UC, 4163, "（common.py:4163）")}。
 
-## 2.7 DeepEP：normal、low_latency 和 auto
+### 2.7 DeepEP：normal、low_latency 和 auto
 
 DeepEP 是 DeepSeek 开源的 EP 通信库，两套 kernel[[8]](https://github.com/deepseek-ai/DeepEP)。normal 面向 prefill：先按节点去重，一个 token 发到一个节点只走一次 RDMA，再由 NVLink 转给节点内的专家，吞吐高，但发送前要先算 layout，CPU 要等接收计数才能分配 buffer，所以没法被 CUDA Graph 录进去。low_latency 面向 decode：纯 RDMA 点对点，buffer 预分配成固定形状，支持 CUDA Graph，还有 hook 模式，发出去就让出 GPU，不占 SM，这是 2.11 节 TBO 能工作的前提。
 
@@ -168,7 +168,7 @@ low_latency 的 buffer 按「每 rank 最大 token 数 × 专家数」预分配�
 
 还有一处权重上的变化：a2a 后端下共享专家不切，每卡一份完整的[（deepseek_v2.py:874-878）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/models/deepseek_v2.py#L874)。DeepSeek-V3 的共享专家 FP8 下合计 2.55 GB，TP8 时每卡只有 0.32 GB。和稠密层 DP 一起，DeepEP 每卡比 DP Attention 加 MoE TP 再多 3 GB 权重（见 4.1）。
 
-## 2.8 EPLB：给热专家加副本，再按负载装箱
+### 2.8 EPLB：给热专家加副本，再按负载装箱
 
 ![EPLB：把热专家多复制几份，再按负载装箱到 GPU](assets/11-parallelism/fig-04.svg)
 
@@ -188,7 +188,7 @@ DeepSeek 的推理系统公开说明里给了部署规模：prefill 每个实例
 
 冗余槽位放哪里很关键。sglang 的默认 --init-expert-location trivial 把冗余槽位按编号补齐，第 i 个冗余放第 i % 256 号专家，也就是给 0 到 31 号专家各加一个副本，和热度无关。4.7 节的结果是这样摆和不加冗余几乎一样（2.50x 对 2.51x）。冗余要配 EPLB 才有意义。
 
-## 2.9 统计会过期：周期重排和 recorder
+### 2.9 统计会过期：周期重排和 recorder
 
 EPLB 按一个统计窗口的负载规划，负载一漂移，旧方案的收益就掉。4.8 节的模拟里，专家热度乘一个 exp(N(0, σ)) 的扰动，σ=0.6 时旧方案的均衡度从 0.875 掉到 0.606，σ=1.0 时掉到 0.415，和不做 EPLB 差不多。真实负载的漂移来自请求分布：编码题、数学题和闲聊激活的专家不一样，一天之内流量构成的变化就够让统计过期。
 
@@ -200,7 +200,7 @@ sglang 的对策是 --enable-eplb[（exec\_.py:925）](https://github.com/sgl-pr
 
 文件里有 logical_count，可以直接喂给 --init-expert-location，它接受 .pt、.json 或 JSON 字符串，键可以是 physical_to_logical_map 或 logical_count[（expert_location.py:769-800）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/eplb/expert_location.py#L769)。PD 分离时 prefill 和 decode 的负载形状不同，要各自统计、各自规划。
 
-## 2.10 多副本时发给哪一个：static 和 dynamic
+### 2.10 多副本时发给哪一个：static 和 dynamic
 
 一个逻辑专家有多个副本时，每个 token 要挑一个。--ep-dispatch-algorithm 有两种[（exec\_.py:920）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/exec_.py#L920)。static 在加载时为每个源 rank、每个逻辑专家查一张固定表，按同卡、同节点、其余均分的优先级生成，随机种子固定为 42[（expert_location.py:615）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/eplb/expert_location.py#L615)；dynamic 每个 token 在副本之间轮转[（expert_location_dispatch.py:132）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/eplb/expert_location_dispatch.py#L132)。
 
@@ -208,7 +208,7 @@ sglang 的对策是 --enable-eplb[（exec\_.py:925）](https://github.com/sgl-pr
 
 4.9 节的结果是 static 的均衡度略低于 dynamic（0.943 对 0.968）：同一节点内的源 rank 都挑同一个本地副本，副本之间的负载会出现偏差，而 EPLB 规划时假设副本平分负载。差距不大，static 换来的是更少的跨节点流量。
 
-## 2.11 TBO：一批切两半，计算和通信错开
+### 2.11 TBO：一批切两半，计算和通信错开
 
 ![TBO：一批切两半，一半在算时另一半的 token 在网上飞](assets/11-parallelism/fig-05.svg)
 
@@ -226,7 +226,7 @@ TBO 有代价。小 batch 时注意力和专家都卡在读权重上，切成两
 
 SBO（single-batch overlap）是另一种思路，不切批，在一个 micro-batch 内部让通信和计算重叠，参数是 --enable-single-batch-overlap[（exec\_.py:1062）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/exec_.py#L1062)，适合 batch 小、切两半不划算的 decode。
 
-## 2.12 单机并行方案选型
+### 2.12 单机并行方案选型
 
 单机 8 卡，按模型和负载分三种情况：
 
@@ -236,7 +236,7 @@ SBO（single-batch overlap）是另一种思路，不切批，在一个 micro-ba
 
 Qwen3-235B 这类 GQA 的 MoE 模型介于两者之间：KV 头只有 4 个，TP8 复制 2 份，attn_dp2 能去掉复制；专家在 FP8 下 TP8 切不开，加 --ep 8。SGLang 文档的 EP 一页给的单机示例就是 --tp 8 --ep 8 加 deepep 和 deep_gemm 的组合[[3]](https://docs.sglang.io/docs/advanced_features/expert_parallelism)。
 
-## 2.13 多机：LMSYS 和 DeepSeek 的两份配方
+### 2.13 多机：LMSYS 和 DeepSeek 的两份配方
 
 LMSYS 在 12 个节点、96 张 H100 上的部署[[1]](https://www.lmsys.org/blog/2025-05-05-large-scale-ep/)：prefill 3 个节点、decode 9 个节点（也有 4 加 9 的对照），PD 分离。prefill 侧 EP32，DeepEP normal、分层 EPLB、TBO。decode 侧 EP72，low_latency、全局 EPLB、TBO、CUDA Graph。注意力全部 DP，稠密层 DP，lm_head DP。
 
@@ -246,7 +246,7 @@ LMSYS 在 12 个节点、96 张 H100 上的部署[[1]](https://www.lmsys.org/blo
 
 GB200 NVL72 上同样的套路走得更远，72 张卡在一个 NVLink 域内，decode 的 EP72 不再跨 RDMA[[16]](https://www.lmsys.org/blog/2025-06-16-gb200-part-1/)。字节跳动的 MegaScale-Infer 把注意力和专家拆到不同的卡组上，各自按最合适的并行度扩展，中间用 M:N 的通信库连起来，是 DP Attention 加 EP 再往前一步的做法[[17]](https://arxiv.org/abs/2504.02263)。
 
-## 2.14 vLLM 的做法
+### 2.14 vLLM 的做法
 
 vLLM 的数据并行由 N 个 API server 和 N 个 DP EngineCore 组成，负载均衡有三种方式：内置模式按每个引擎 running 加 waiting 的队列长度选，外部模式交给上游路由，混合模式节点内用内置、节点间用外部[[18]](https://docs.vllm.ai/en/latest/serving/data_parallel_deployment.html)。MoE 用 --enable-expert-parallel 开 EP，all2all 默认 allgather_reducescatter；--enable-eplb 开专家负载均衡，--enable-dbo 开双 batch 重叠，长上下文 decode 用 decode_context_parallel_size 开 DCP[[19]](https://docs.vllm.ai/en/latest/serving/expert_parallel_deployment.html)。
 
@@ -261,7 +261,7 @@ SGLang 的对应参数是 attn_dp_size 开注意力 DP，load_balance_method 选
 
 ![能力集合接近，均衡粒度不同](assets/11-parallelism/fig-06.svg)
 
-# 第 3 章 源码走读：从 --tp 到一次 MoE 层前向的 18 个落脚点
+## 第 3 章 源码走读：从 --tp 到一次 MoE 层前向的 18 个落脚点
 
 前 9 行是启动时的参数解析，后 9 行是运行时。路径相对 python/sglang/srt/。
 
@@ -288,11 +288,11 @@ SGLang 的对应参数是 attn_dp_size 开注意力 DP，load_balance_method 选
 
 读 DeepSeek 的 MoE 层，从 deepseek_v2.py 的 forward 进去，\_enable_a2a_moe 决定走 forward_normal（:1303）还是 forward_deepep（:1527）[（deepseek_v2.py:999）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/models/deepseek_v2.py#L999)。forward_deepep 里依次是 gate、select_experts、dispatcher.dispatch、experts、dispatcher.combine，加上共享专家，TBO 的 6 段就是按这几个调用切开的。
 
-# 第 4 章 实验：在 CPU 上算显存、通信和负载
+## 第 4 章 实验：在 CPU 上算显存、通信和负载
 
 实验都在 CPU 上跑，只用标准库。参数解析、FP8 整除、DP 补齐、EPLB 和 TBO 切分是按源码逐行移植的，结果应该和真实启动一致。显存和容量按结构累加，权重应该和日志差在 1 GB 以内。通信和 TBO 的耗时是粗估模型，用来看趋势和量级。
 
-## 4.1 每卡显存和 KV 容量
+### 4.1 每卡显存和 KV 容量
 
 ```bash
 cd zero-to-sglang/11-parallelism
@@ -325,7 +325,7 @@ Llama-3.1-70B  bf16 权重  H100 SXM
 
 H100 的三行说明了大规模 EP 的显存为什么反而更宽裕：TP16 每卡只有 43 GB 权重，但 KV 存 16 份，整组只有 360k token；EP32 加 32 冗余，路由专家摊到每卡 23 GB，合计 42 GB，和 TP16 差不多，整组却能挂 11.9M token，是 TP16 的 33 倍。Llama-3.1-70B 那两行是反例：KV 本来不复制，开 attn_dp2 每卡 token 减半还多，整组反而少了 7%。
 
-## 4.2 rank 编号和参数校验
+### 4.2 rank 编号和参数校验
 
 ```bash
 python3 sim_parallel.py --scenario layout
@@ -356,7 +356,7 @@ tp=16, attn_dp=2, attn_cp=2（attn_tp=4）：
 
 tp 维变化最快意味着同一个注意力 TP 组的卡编号相邻，单机 8 卡时它们落在同一节点、走 NVLink。多机时如果 attn_tp 跨了节点，注意力里的 all-reduce 就要走 RDMA，这是 attn_tp 一般不超过 8 的原因。第四条校验是 2.2 讲的静默改写，第六条说明冗余专家除了均衡负载，还有一个作用是让 256 不能整除的 EP 规模能起来。
 
-## 4.3 FP8 整除和稠密层的最优 TP
+### 4.3 FP8 整除和稠密层的最优 TP
 
 ```bash
 python3 sim_parallel.py --scenario shard
@@ -379,7 +379,7 @@ FP8 块量化（128×128）要求：列切后的输出维、行切后的输入�
 
 Qwen3-235B 那一行从 TP8 起就是 ✗，和 discussion #1674 的报错对应。DeepSeek-V3 的专家到 TP32 才出问题，但 --tp 32 不带 EP 本来就不是合理配置。最优 TP 那四行说明 prefill 时 token 多、激活大，稠密层应该少切甚至不切；decode 每卡 token 少时最优 TP 变大，但它还要和两次 all-reduce 的通信比，LMSYS 最后选了全 DP。
 
-## 4.4 每层通信字节，对账 DeepEP README
+### 4.4 每层通信字节，对账 DeepEP README
 
 ```bash
 python3 sim_parallel.py --scenario comm
@@ -409,7 +409,7 @@ python3 sim_parallel.py --scenario comm
 
 ![EP 把每卡通信量压到不到一半，卡越多延迟反而越高](assets/11-parallelism/fig-07.svg)
 
-## 4.5 DP gather 的补齐方式
+### 4.5 DP gather 的补齐方式
 
 ```bash
 python3 sim_parallel.py --scenario padding
@@ -428,7 +428,7 @@ python3 sim_parallel.py --scenario padding
 
 最值得看的是「一卡独大」：如果走 MAX_LEN，buffer 是 512 × 8 行，每卡发 102.8 MB；SUM_LEN 只开 568 行，28.5 MB。prefill 那一行 310.9 MB 说明了为什么 DP Attention 下 prefill 的 chunk 要除以 attn_dp：一个 rank 的长 prompt 会让所有 rank 一起发几百 MB。线上看到 DP Attention 的 decode 突然变慢，先查是不是有 rank 在做长 prefill。
 
-## 4.6 DeepEP low_latency 的 buffer
+### 4.6 DeepEP low_latency 的 buffer
 
 ```bash
 python3 sim_parallel.py --scenario deepep
@@ -451,7 +451,7 @@ python3 sim_parallel.py --scenario deepep
 
 buffer 按每个专家一个接收槽位预留，所以和专家数成正比，和 EP 规模无关。把每卡 decode batch 从 128 开到 256，DeepEP 的 buffer 从 2.15 GB 涨到 4.29 GB，KV 池要让出这部分。deepep.py 里有一行注释提醒 decode 引擎的实际 batch 应该小于 256（:753），超过这个量级 low_latency 的优势会被 buffer 和 RDMA 消息数吃掉。
 
-## 4.7 EPLB 的均衡度
+### 4.7 EPLB 的均衡度
 
 ```bash
 python3 eplb_sim.py
@@ -484,7 +484,7 @@ python3 eplb_sim.py --scenario example
 
 这是 deepseek-ai/EPLB README 的例子，12 个专家、4 组、4 个冗余摆到 2 节点 × 4 GPU，两层的 phy2log 逐位一致，说明移植是对的。
 
-## 4.8 负载漂移和放置策略
+### 4.8 负载漂移和放置策略
 
 ```bash
 python3 eplb_sim.py --scenario shift
@@ -506,7 +506,7 @@ python3 eplb_sim.py --scenario locality
 
 漂移表说明重排的价值：重新统计、重新规划后都回到 0.86 上下，旧方案随 σ 一路掉。放置表里分层策略的跨节点副本占比是 0，一个 token 平均碰 2.9 个节点；全局策略多碰 0.7 个节点，换来均衡度从 0.77 到 0.995。prefill 的 normal 模式按节点去重，多碰一个节点就多一份 RDMA 字节，所以 prefill 选分层更合算。
 
-## 4.9 多副本分派
+### 4.9 多副本分派
 
 ```bash
 python3 eplb_sim.py --scenario dispatch
@@ -521,7 +521,7 @@ EP32 + 32 冗余：24 个逻辑专家有多个副本
 
 差距 3 个点。static 让同节点的源 rank 都挑本地副本，省跨节点流量；dynamic 在副本间轮转，更均衡。有 a2a 时默认 static 是合理的，跨节点流量的代价通常比这 3 个点大。
 
-## 4.10 TBO 的切分
+### 4.10 TBO 的切分
 
 ```bash
 python3 tbo_sim.py
@@ -544,7 +544,7 @@ decode：按请求数对半（compute_split_seq_index，bs // 2）
 
 bs=1 时 A 拿 0 条，整批交给 B，这一步等于没开 TBO。[8192] 单条长 prompt 平衡切切不开，两段切把它劈成两个 4096。[1] 只有 1 个 token，两段切会让 A 有 1 条序列却分到 0 个 token，违反 batch_size 不大于 token 数，回退成按序列切。
 
-## 4.11 TBO 的得失
+### 4.11 TBO 的得失
 
 ```bash
 python3 tbo_sim.py --scenario decode
@@ -573,7 +573,7 @@ prefill 关 TBO 的折算是每节点 52k token/s，和 LMSYS 实测的 5.0 万�
 
 > 💡 **实验记录**：各场景都跑了一遍，又做了三个改动：在 sim_parallel.py 的 memory 场景里给 Qwen3-235B 加一行 --tp 8 --attn-dp-size 4，看 KV 复制和整组容量怎么变，弄清了为什么 attn_dp 超过 tp ÷ kv_heads 以后就没有收益。在 eplb_sim.py 的 make_load 里把组间热度的差距调大一倍，比较分层和全局两种策略的均衡度差距会不会变大。在 tbo_sim.py 的 HW 里把 comm_fixed_us 从 15 改成 40（模拟更慢的网络），看 decode 的拐点往哪边移。命令和期望输出见 [README.md](../11-parallelism/README.md)，边界用例见 [test_parallel.py](../11-parallelism/test_parallel.py)。
 
-## 4.12 在真机上校准
+### 4.12 在真机上校准
 
 模拟给的是结构和量级，真实的数字要在自己的集群上量：
 
@@ -607,9 +607,9 @@ python3 tests/test_low_latency.py
 
 bench_serving 的参数说明见 Bench Serving Guide[[20]](https://docs.sglang.io/docs/developer_guide/bench_serving)，profile 的方法见 Benchmark and Profiling[[21]](https://docs.sglang.io/docs/developer_guide/benchmark_and_profiling)。第 3 步导出的 logical_count 先拿到 eplb_sim.py 里算一下均衡度，低于 0.6 再考虑开 EPLB。第 4 步至少分三档并发，找到自己负载下的拐点。
 
-# 第 5 章：调过的参数和踩过的坑
+## 第 5 章：调过的参数和踩过的坑
 
-## 5.1 动过的参数
+### 5.1 动过的参数
 
 | 参数 | 默认 | 管什么 | 什么时候动它 |
 |-|-|-|-|
@@ -633,7 +633,7 @@ bench_serving 的参数说明见 Bench Serving Guide[[20]](https://docs.sglang.i
 
 参数的完整说明见 Server Arguments[[22]](https://docs.sglang.io/docs/advanced_features/server_arguments)。调参的整体顺序见 Hyperparameter Tuning[[23]](https://docs.sglang.io/docs/advanced_features/hyperparameter_tuning)：先定并行方式让 KV 容量够用，再调 chunk 和并发，最后才是 EPLB、TBO 这类优化。PD 分离下两侧参数的配法见 PD Disaggregation[[24]](https://docs.sglang.io/docs/advanced_features/pd_disaggregation)。
 
-## 5.2 踩过的坑
+### 5.2 踩过的坑
 
 > 💡 **踩过的坑**：我们给 GQA 模型也开了 DP Attention。KV 头数大于等于 tp 时，TP 下 KV 本来就不复制，开 DP Attention 只会让每卡权重变大、容量变小。后来先算 tp ÷ kv_heads，大于 1 才开，且 attn_dp 不超过这个数。
 
@@ -651,7 +651,7 @@ bench_serving 的参数说明见 Bench Serving Guide[[20]](https://docs.sglang.i
 
 > 💡 **踩过的坑**：FP8 MoE 模型报 block_n 整除错误，我们第一反应是降精度。后来发现先试 --ep 让专家不切，或者把稠密层写 --moe-dense-tp-size 1，通常不需要换 BF16。
 
-## 5.3 我们的看法
+### 5.3 我们的看法
 
 SGLang 的并行设计有一个好的出发点：只有一个总卡数 --tp，注意力和 MoE 各自在这组卡里决定怎么切。这让「注意力按 DP、专家按 EP」这种混合切法只需要多写两个参数，不需要换一套部署方式。代价是参数之间的关系藏在派生公式和静默改写里，--ep 被 a2a 后端改掉、chunk 被 attn_dp 除掉、auto 模式被其他 rank 的 prefill 拖成 normal，这些都不报错。
 
@@ -663,7 +663,7 @@ MLA 让 DP Attention 从一个可选项变成了 DeepSeek 系模型高吞吐部�
 
 另一个方向是 MegaScale-Infer 那样把注意力和专家拆开部署，各自扩展[[17]](https://arxiv.org/abs/2504.02263)。在我们看来，对大多数团队，单机 8 卡的 DP Attention 加 EP 已经能拿到大部分收益，跨节点的大规模 EP 要配 PD 分离、EPLB、TBO 一整套，值不值得做取决于流量是否大到能把每卡 batch 撑到 128 以上。
 
-# 第 6 章：上线核对和下一步
+## 第 6 章：上线核对和下一步
 
 > 📌 **上线前逐条核对**
 > - 核对过启动日志里的 attn_tp、moe_tp、ep_size 和 sim_parallel.py 的推算一致，没有被 a2a 后端静默改写
@@ -680,7 +680,7 @@ MLA 让 DP Attention 从一个可选项变成了 DeepSeek 系模型高吞吐部�
 
 下一步：[SGL-12｜原理｜量化：FP8、INT4 与 KV 量化怎么选](./12-quantization.md) 讲量化。这一篇碰到了两次量化：FP8 块量化的 128 整除决定了 TP 能切多大，DeepEP 的 dispatch 用 FP8 把消息字节减半。下一篇讲 SGLang 支持的权重量化（FP8 块量化、W4A8、GPTQ、AWQ）和 KV 量化，各自的精度代价、显存收益和 kernel 选择，以及怎么在上线前验证量化没有把模型弄坏。
 
-# 参考文献
+## 参考文献
 
 按正文首次引用顺序编号，资料截至 2026 年 10 月底。源码以 sgl-project/sglang 主干提交 8fabf5e（2026 年 10 月 28 日）和 v0.5.22 发行版为准。
 

@@ -1,0 +1,13 @@
+{
+  "title": "从 0 开始 SGLang",
+  "repo": "zero-to-sglang",
+  "github_user": "zyaochen",
+  "author": "陈子瑶",
+  "description": "按章拆 SGLang：内存池与页表、RadixAttention、overlap 调度、HiCache 与 PD 分离",
+  "prefix": "SGL",
+  "index_stage": "索引",
+  "stages": ["上手", "原理", "实战", "前沿", "专题"],
+  "min_cjk": 5500,
+  "banned_phrases": [],
+  "require_colab": true
+}

@@ -8,7 +8,7 @@
 >
 > **代码**：[zero-to-sglang/02-ledger](../02-ledger)。sim_ledger.py 和 sim_roofline.py 只用标准库，CPU 上能跑。切池逻辑按主干 8fabf5e 逐行核对，模型结构取自各家 config.json。
 
-# 导读：结论先行
+## 导读：结论先行
 
 1. **同一张 80 GB 卡，KV 池能差 10 倍**。Qwen3-8B 单卡有 50 GiB 的 KV 池，gpt-oss-120b 单卡只剩 4.9 GiB，连一条 131K 的满长请求都放不下。差别全在权重占了多少，以及每个 token 的 KV 有多大。
 2. **每 token 的 KV 字节由注意力结构决定，差距可达 40 倍**。Llama-3.1-70B 如果用 MHA 是每 token 2.5 MB，GQA 压到 320 KB；DeepSeek-V3 的 MLA 只存 576 维 latent，每 token 68.6 KB[[1]](https://arxiv.org/abs/2305.13245)[[2]](https://arxiv.org/abs/2405.04434)。选模型的时候就已经决定了池子能装多少。
@@ -20,7 +20,7 @@
 
 **📎 与系列其他文档的分工**：本篇把模型结构换算成 SGLang 启动日志里的数字：权重多大，每 token 的 KV 多少字节，一张卡能放多少 token，decode 一步要读多少字节。注意力和 MoE 的结构只讲到能算账为止。启动链路和 mem_fraction_static 的推导在 [SGL-01｜上手｜第一个服务：安装、启动、发请求和读懂启动日志](./01-first-server.md) 已经讲过，这里直接用结论；账本里的 KV 池怎么被切成页、怎么分配给请求，留给 [SGL-07｜原理｜内存池与页表：req_to_token、token_to_kv 与 page size](./07-memory-pool.md)。
 
-# 第 1 章 问题：一张卡能装多少，装进去跑多快
+## 第 1 章 问题：一张卡能装多少，装进去跑多快
 
 [SGL-01｜上手｜第一个服务：安装、启动、发请求和读懂启动日志](./01-first-server.md) 用 Qwen3-8B 走通了启动，日志里的 367k token 和公式对上了。换一个模型，问题马上变复杂：
 
@@ -41,19 +41,19 @@
 | MoE 小 batch 延迟抖得厉害 | 命中专家数随 batch 的变化 | 2.6 |
 | 不知道实测离上限多远 | MBU、MFU | 2.7、4.4 |
 
-# 第 2 章 原理：显存账本与 Roofline
+## 第 2 章 原理：显存账本与 Roofline
 
-## 2.1 每卡显存分四段
+### 2.1 每卡显存分四段
 
 模型加载完、KV 池建好之后，一张卡的显存可以切成四段：CUDA 上下文和 NCCL 等固定开销，权重，留给激活和 CUDA Graph 的预留，以及 KV 池。[SGL-01｜上手｜第一个服务：安装、启动、发请求和读懂启动日志](./01-first-server.md) 推导过 KV 预算：
 
 $$B_{KV} = F_1 - F_0\times(1 - f)$$
 
-F${}_{0}$ 是加载权重前的空闲显存，F${}_{1}$ 是加载后的空闲显存，f 是 mem_fraction_static。换个写法更直观：KV 池等于加载前空闲显存乘以 f，再减去权重。权重每多 1 GiB，KV 池就少 1 GiB，预留那一段不受影响。
+F$`{}_{0}`$ 是加载权重前的空闲显存，F$`{}_{1}`$ 是加载后的空闲显存，f 是 mem_fraction_static。换个写法更直观：KV 池等于加载前空闲显存乘以 f，再减去权重。权重每多 1 GiB，KV 池就少 1 GiB，预留那一段不受影响。
 
 开头的堆叠图把八个典型场景摆在一起。Qwen3-8B 单卡权重 15 GiB，KV 池 50 GiB；同一张卡跑 gpt-oss-120b，MXFP4 权重仍有 60.7 GiB，KV 只剩 4.9 GiB。Qwen3-235B 八卡，BF16 权重每卡 54.7 GiB，换成 FP8 降到 27.4 GiB，KV 池从 9.45 GiB 涨到 36.82 GiB。权重量化对 KV 容量的影响，往往比 KV 量化本身更大，这一点在 [SGL-12｜原理｜量化：FP8、INT4 与 KV 量化怎么选](./12-quantization.md) 会再回来。
 
-## 2.2 每 token 的 KV 字节
+### 2.2 每 token 的 KV 字节
 
 池子的 GiB 数除以每 token 的字节数，就是 max_total_num_tokens。每 token 字节数由注意力结构决定，SGLang 在主干里按三种结构分别计价。
 
@@ -73,7 +73,7 @@ latent 不分头，没法按 TP 切，所以每张卡都存完整一份。8 卡 
 
 图里有两个对比，我们印象很深。同为 GQA，Qwen3-235B 每 token 188 KB，比 Llama-70B 的 320 KB 小，可它在 TP8 下每卡仍是 47 KB，因为 4 个 KV 头切到 8 卡只能各存一份完整的头，一半的卡在存重复数据。Llama-70B 有 8 个头，TP8 时每卡 1 个头、40 KB，从 TP4 到 TP8，权重减半让 KV 池从 31.86 涨到 47.75 GiB，每 token 字节也减半，token 数是原来的 3 倍。
 
-## 2.3 滑窗层：两个池，一个比例
+### 2.3 滑窗层：两个池，一个比例
 
 滑窗注意力让每个 token 只看最近 W 个 token，Longformer 和 Mistral 7B 都用过[[9]](https://arxiv.org/abs/2004.05150)[[10]](https://arxiv.org/abs/2310.06825)。gpt-oss-120b 是 36 层，全注意力层和窗口 128 的滑窗层各 18 层交替，8 个 KV 头、head_dim 64[[11]](https://arxiv.org/abs/2508.10925)[[12]](https://huggingface.co/openai/gpt-oss-120b/blob/main/config.json)。滑窗层理论上每个请求最多只存 128 个 token，全长计价每 token 72 KB 显然高估了。
 
@@ -91,7 +91,7 @@ full_layer_tokens 才是 max_total_num_tokens，决定能驻留多少上下文�
 
 把 ρ 降到 0.25，每 token 计价变成 45 KB，同样的池子多装 44% 的 token。再把 mem_fraction_static 提到 0.9、max_running_requests 压到 256，req_to_token 表从 1.00 GiB 降到 0.13 GiB，KV 池涨到 10.4 GiB，max_total_num_tokens 变成 24.3 万，满长请求能装 1.9 条。代价和边界放在 5.2 节讲。
 
-## 2.4 最大请求数和满长请求数
+### 2.4 最大请求数和满长请求数
 
 max_running_requests 没指定时由 [resolve_max_num_reqs](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/kv_cache_configurator.py#L3119) 给出：token 数除以 context_len 再乘 512，夹在 2048 到 4096 之间，再和 token 数的一半取小。日志里看到的几乎总是 2048 或 4096，它只决定 req_to_token 表开多大，表的大小是（请求数 + 1）×（context_len + 4）× 4 字节。
 
@@ -112,7 +112,7 @@ max_running_requests 没指定时由 [resolve_max_num_reqs](https://github.com/s
 
 满长条数用的是 config.json 里的 context_len：Qwen3-8B 是 40960，Llama-3.1-70B 和 gpt-oss 是 131072，Qwen3-235B 是 40960，DeepSeek-V3 是 163840[[14]](https://huggingface.co/Qwen/Qwen3-235B-A22B/blob/main/config.json)[[8]](https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/main/config.json)。业务里大多数请求远短于满长，所以第二个数，平均长度下能驻留几条，更接近真实并发。账本脚本默认按 4096 算，可以用 --avg-ctx 改。
 
-## 2.5 Roofline：一步最快多快
+### 2.5 Roofline：一步最快多快
 
 池子装满之后，下一个问题是一步前向要多久。Roofline 模型给出一个简单的下限[[3]](https://dl.acm.org/doi/10.1145/1498765.1498785)：
 
@@ -134,7 +134,7 @@ b 小的时候分母被权重主导，强度约等于 b；b 大了以后分母�
 
 **prefill 一个 chunk**。n 个 token 共享一次权重读取，强度约等于 n。Qwen3-8B 从 295 个 token 起转为算力瓶颈。chunk 继续加大，tok/s 反而下降：1024 时 64,063 tok/s，16384 时 49,530 tok/s，因为注意力 FLOP 随 chunk 长度平方增长。这也是 chunked prefill 默认切到 8192 或 16384 的部分原因，切块对算力利用率几乎无损，具体权衡见 [SGL-06｜原理｜Chunked prefill：切块大小、mixed chunk 与 TTFT / ITL 的取舍](./06-chunked-prefill.md)。
 
-## 2.6 MoE：batch 决定读多少专家
+### 2.6 MoE：batch 决定读多少专家
 
 MoE 模型每个 token 只激活 k 个专家，可 decode 一步要读的是这一批 token 选中的所有专家的并集。假设路由均匀且相互独立，b 个 token 时每层被至少选中一次的专家数期望是：
 
@@ -148,7 +148,7 @@ $$E_{hit}(b) = E\times\left(1 - \left(1 - \frac{k}{E}\right)^b\right)$$
 
 这个公式是上界。真实路由有偏，热门专家被反复选中，命中数比公式少，实际读取量也更少。DeepSeek-V3 的技术报告和 SGLang 的大规模 EP 实践都在利用这一点，专家负载不均衡反过来又会影响 EP 下的通信，见 [SGL-11｜原理｜并行：TP、DP Attention、EP 怎么组合](./11-parallelism.md)[[7]](https://arxiv.org/abs/2412.19437)[[16]](https://www.lmsys.org/blog/2025-05-05-large-scale-ep/)。
 
-## 2.7 MBU 和 MFU
+### 2.7 MBU 和 MFU
 
 Roofline 给的是下限，实测一定更慢。两者之比就是利用率[[17]](https://www.databricks.com/blog/llm-inference-performance-engineering-best-practices)：
 
@@ -158,7 +158,7 @@ decode 看 MBU，因为它受带宽限制；prefill 看 MFU，因为它受算力
 
 这套算法只计 HBM 读写和矩阵乘，不计 kernel launch、TP 通信、采样和调度。它是一个刻意简化的模型，好处是能在启动之前算出来，并且给出一个可以对比的标尺。完整的端到端延迟分析和压测方法在 [SGL-03｜上手｜指标与压测：TTFT、TPOT、ITL 与 goodput](./03-bench.md)，kernel 级的 profile 在 [SGL-18｜实战｜可观测与 profiling：从指标到 kernel](./18-observability.md)。
 
-## 2.8 vLLM 的做法
+### 2.8 vLLM 的做法
 
 账本的物理部分两边一样：权重、KV、激活三项加起来不能超过显存，decode 受带宽限制，prefill 受算力限制，Roofline 的拐点由硬件决定，与框架无关。差别在 KV 那一项怎么记账。vLLM 的 Hybrid KV Cache Manager 把全注意力层和滑窗层分成若干组，每组层数相同，所有组共用一个块池、一个块大小，层数凑不齐的组用空位补齐[[18]](https://docs.vllm.ai/en/latest/design/hybrid_kv_cache_manager.html)。SGLang 对滑窗模型开两个池，全注意力池和 SWA 池按 swa_full_tokens_ratio 分显存。
 
@@ -172,14 +172,14 @@ decode 看 MBU，因为它受带宽限制；prefill 看 MFU，因为它受算力
 
 ![账本的物理上限相同，KV 的记账方式不同](assets/02-ledger/fig-05.svg)
 
-# 第 3 章 源码走读：账本在主干的哪几行
+## 第 3 章 源码走读：账本在主干的哪几行
 
 按 KV 池从算预算到切成两个池的顺序读。行号对应主干 8fabf5e。
 
 | 顺序 | 位置 | 做什么 |
 |-|-|-|
 | 1 | [memory_hook.py:47 handle_gpu_memory_settings](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/memory_hook.py#L47) | 没传 --mem-fraction-static 时按显存档位算预留和 f，推导见 SGL-01 |
-| 2 | [kv_cache_configurator.py:2990 \_profile_available_bytes](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/kv_cache_configurator.py#L2990) | 加载权重后算 KV 预算 B${}_{KV}$ |
+| 2 | [kv_cache_configurator.py:2990 \_profile_available_bytes](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/kv_cache_configurator.py#L2990) | 加载权重后算 KV 预算 B$`{}_{KV}`$ |
 | 3 | [pool_configurator.py:1715 create_memory_pool_configurator](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/model_executor/pool_configurator.py#L1715) | 四选一：DeepSeek-V4 专用、按请求上限切滑窗池、按比例切滑窗池、普通模型 |
 | 4 | [pool_configurator.py:219 DefaultPoolConfigurator](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/model_executor/pool_configurator.py#L219) | MHA、GQA、MLA 的每 token 字节；MLA 分支在第 359 行起，按 latent 维度计 |
 | 5 | [model_config.py:1718 get_num_kv_heads](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/configs/model_config.py#L1718) | KV 头按 TP 切，头数少于 TP 组时每卡保留 1 个 |
@@ -199,9 +199,9 @@ decode 看 MBU，因为它受带宽限制；prefill 看 MFU，因为它受算力
 
 实测工具是 [benchmark/one_batch.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/benchmark/one_batch.py)。它不起服务，直接用底层 ModelRunner 跑一个静态 batch：先 prefill，再 decode 若干步，从第二个输出 token 起取中位数作为 median_decode_latency（第 880 行）。--result-filename 默认是 result.jsonl，结果按行追加（第 1004 行），多次运行会叠在同一个文件里，我们吃过一次亏以后，换场景前都会换文件名或用 --run-name 区分。--load-format dummy 用随机权重，不用下载 checkpoint 就能测速度[[20]](https://docs.sglang.io/docs/developer_guide/benchmark_and_profiling)。
 
-# 第 4 章 实验：算账、对账、测利用率
+## 第 4 章 实验：算账、对账、测利用率
 
-## 4.1 十个场景的对照
+### 4.1 十个场景的对照
 
 ```bash
 git clone https://github.com/zyaochen/zero-to-sglang.git && cd zero-to-sglang/02-ledger
@@ -210,7 +210,7 @@ python3 sim_ledger.py --compare
 
 输出就是 2.4 节的表。先挑一行和自己线上配置最接近的，看 KV 池和 token 数是不是和启动日志对得上。
 
-## 4.2 单个场景的完整账本
+### 4.2 单个场景的完整账本
 
 ```bash
 python3 sim_ledger.py --model gpt-oss-120b --gpu h100-sxm
@@ -262,7 +262,7 @@ sglang serve --model-path openai/gpt-oss-120b \
 
 启动后对两行日志：full_layer_tokens 对 max_total_num_tokens，swa_layer_tokens 对同名一行。偏差 2% 以内正常，超过 10% 先查 mem_fraction_static 是不是被别的参数覆盖了、权重 dtype 是不是和账本假设一致。
 
-## 4.3 Roofline 表
+### 4.3 Roofline 表
 
 ```bash
 python3 sim_roofline.py --model qwen3-8b --gpu h100-sxm
@@ -287,7 +287,7 @@ Qwen3-8B 的 decode 部分：
 
 DeepSeek-V3 在 8 卡 H200 上 prefill 从 2870 token 起才转为算力瓶颈，比稠密模型晚一个数量级。原因是每次 prefill 都要读一遍全部 256 个专家的权重，chunk 太小时这些字节摊不开。MoE 模型的 chunked prefill 不宜切得太细。
 
-## 4.4 上卡实测，算利用率
+### 4.4 上卡实测，算利用率
 
 ```bash
 python -m sglang.benchmark.one_batch --model-path Qwen/Qwen3-8B \
@@ -310,9 +310,9 @@ decode 的下限按平均上下文 input + output/2 算。MBU 稳定在 74% 说�
 
 > 💡 **实验记录**：我们用线上的模型和卡跑了一遍：先 sim_ledger 预测 token 数，启动后和日志对账；再用 one_batch 扫 batch 1、2、4、8、16、32、64，算出每档 MBU，画出 decode 吞吐随 batch 的曲线，标出 KV 池能驻留的上限。MoE 模型重点看 1 到 8 之间单步时间涨了几倍，再和 2.6 节的公式对比，差得越多说明路由越偏。代码在 [README.md](../02-ledger/README.md)。
 
-# 第 5 章：调过的参数和踩过的坑
+## 第 5 章：调过的参数和踩过的坑
 
-## 5.1 影响账本的参数
+### 5.1 影响账本的参数
 
 | 参数 | 影响哪一项 | 什么时候改它 |
 |-|-|-|
@@ -324,7 +324,7 @@ decode 的下限按平均上下文 input + output/2 算。MBU 稳定在 74% 说�
 | --max-running-requests | req_to_token 表大小 | 长 context_len 模型上这张表能占到 1 GiB；业务并发有上限时显式设小 |
 | --context-length | 满长条数、req_to_token 表 | 业务用不到模型最大长度时调小，省表空间，也避免一条长请求占满池子 |
 
-## 5.2 踩过的坑
+### 5.2 踩过的坑
 
 > 💡 **踩过的坑**：我们曾把 mem_fraction_static 当成 KV 占显存的比例。Qwen3-8B 在 H100 上 f 是 0.83，KV 池只占 79.65 GiB 的 63%。另外 f 调高拿走的是激活余量，KV 池涨了，能跑的最大 chunk 和 Graph 档位没变，最长输入一来就可能 OOM。现在每次改完都用最长输入跑一次。
 
@@ -338,13 +338,13 @@ decode 的下限按平均上下文 input + output/2 算。MBU 稳定在 74% 说�
 
 > 💡 **踩过的坑**：拿稠密模型的经验压测 MoE。MoE 的 TPOT 在 batch 1 到 8 之间变化最剧烈，只测 batch 1 和 batch 64 会漏掉交互式场景最真实的区间。
 
-## 5.3 我们的看法
+### 5.3 我们的看法
 
 账本和 Roofline 都是粗模型，误差来自很多被忽略的东西：kernel launch、通信、调度、碎片、路由偏斜。它们的价值在于便宜和可证伪。启动前算一遍，十分钟就能排除掉明显不可行的配置；上卡后实测和下限一比，差 20% 和差 3 倍是两种完全不同的问题，差 20% 去调参，差 3 倍先查是不是哪条路径走错了。
 
 看新模型时，第一眼看三个数：KV 头数（或者是不是 MLA）、有没有滑窗层、k/E 是多少。这三个数基本决定了它在 SGLang 里的容量曲线和小 batch 延迟曲线，比参数量本身更能说明部署难度。
 
-# 第 6 章：上线核对和下一步
+## 第 6 章：上线核对和下一步
 
 > 📌 **上线前逐条核对**
 > - 用 sim_ledger.py 预测 max_total_num_tokens，和启动日志偏差在 2% 以内
@@ -360,7 +360,7 @@ decode 的下限按平均上下文 input + output/2 算。MBU 稳定在 74% 说�
 
 下一步：[SGL-03｜上手｜指标与压测：TTFT、TPOT、ITL 与 goodput](./03-bench.md) 从单步走到整个服务，讲 TTFT、TPOT、ITL 和 goodput 怎么定义、怎么压测、怎么读百分位，把本章的下限放到真实负载里去检验。
 
-# 参考文献
+## 参考文献
 
 按正文首次引用顺序编号，资料截至 2026 年 10 月底。源码以 sgl-project/sglang 主干提交 8fabf5e（2026 年 10 月 28 日）和 v0.5.22 发行版为准。
 

@@ -16,7 +16,7 @@
 >
 > **代码**：[zero-to-sglang/17-tuning](../17-tuning)。parse_log.py 解析服务日志的全部字段，按 24 种诊断码给出建议参数。tune_sim.py 调参前先算账，覆盖默认值、frac 换 KV、准入方向、chunk 时间线和掉回 eager 的代价。另有调参记录模板、两份样例日志和 83 个测试用例。只用标准库，行号按主干 8fabf5e 核对。
 
-# 导读：结论先行
+## 导读：结论先行
 
 1. **显存先定：frac 决定 KV 池多大，启动余量是验收标准**。mem_fraction_static 不给时按 nvidia-smi 显存分档自动算，H100 预留 13.6 GB，其中 12 GB 是按 chunk 8192 估的激活。对 8B 模型这个预留偏多，启动日志里 available_gpu_mem 落在 12 GB 左右；往上调到余量 5 到 8 GB，KV 能多拿一成。
 2. **准入其次：调度器按 max_tokens 给在跑请求留空间**。每条在跑请求按 min（剩余 max_tokens，4096）× new_token_ratio 预留，ratio 从 0.7 × conservativeness 开始，每步衰减，retract 后被拉回。客户端 max_tokens 写得远大于实际输出时，留出来的空间一直空着，usage 上不去，队列里的请求却进不来。
@@ -30,7 +30,7 @@
 
 **📎 与系列其他文档的分工**：显存账本怎么算，见 [SGL-02｜上手｜推理账本：显存、KV 与 Roofline](./02-ledger.md)。TTFT、ITL 和吞吐怎么测，见 [SGL-03｜上手｜指标与压测：TTFT、TPOT、ITL 与 goodput](./03-bench.md)。调度器的准入和 retract，见 [SGL-05｜原理｜调度器：waiting、running 与 KV 预算](./05-scheduler.md)。chunked prefill 和 mixed chunk，见 [SGL-06｜原理｜Chunked prefill：切块大小、mixed chunk 与 TTFT / ITL 的取舍](./06-chunked-prefill.md)。KV 池怎么定尺寸，见 [SGL-07｜原理｜内存池与页表：req_to_token、token_to_kv 与 page size](./07-memory-pool.md)。overlap 调度和 CUDA Graph，见 [SGL-09｜原理｜Overlap 调度与 CUDA Graph：把 CPU 开销藏到 GPU 后面](./09-overlap-cudagraph.md)。多卡和 DP 下参数的变化，见 [SGL-11｜原理｜并行：TP、DP Attention、EP 怎么组合](./11-parallelism.md)。这一篇把这些篇里的参数表串成一套顺序。
 
-# 第 1 章 问题：参数多，日志里的信号却很少
+## 第 1 章 问题：参数多，日志里的信号却很少
 
 线上常见的情形：
 
@@ -60,9 +60,9 @@
 | 日志里每个字段是什么意思，对应哪个指标 | 2.8、4.1 |
 | 一轮完整的调参怎么做、怎么记 | 4.6、4.7 |
 
-# 第 2 章 原理：显存、准入、图，三笔账各记在哪
+## 第 2 章 原理：显存、准入、图，三笔账各记在哪
 
-## 2.1 mem_fraction_static 的自动值：按显存分档算出来的
+### 2.1 mem_fraction_static 的自动值：按显存分档算出来的
 
 不给 --mem-fraction-static 时，handle_gpu_memory_settings 先按 nvidia-smi 报的显存分档[（memory_hook.py:47）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/memory_hook.py#L47)：20 GB 以下、20 到 35、35 到 60、60 到 90、90 到 160、160 以上，每档定一个默认的 chunked_prefill_size 和 decode 图的最大 bs[（:89）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/memory_hook.py#L89)。
 
@@ -91,7 +91,7 @@ H100 SXM 单卡代进去：nvidia-smi 报 81,559 MiB，激活 8192 × 1.5 = 12,2
 
 ![mem_fraction_static 的自动值里，88% 的预留给了一个 chunk 的激活](assets/17-tuning/fig-02.svg)
 
-## 2.2 启动余量：available_gpu_mem 是验收标准
+### 2.2 启动余量：available_gpu_mem 是验收标准
 
 KV 池的预算在 \_profile_available_bytes 里算[（kv_cache_configurator.py:2990）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/kv_cache_configurator.py#L2990)：权重加载完以后量一次空闲显存，减掉「加载前空闲 × （1 − frac）」，剩下的全给 KV。frac 实际控制的是「加载前空闲显存里留多少不给 KV」，这一块叫 slack。sample_before.log 里加载前空闲 78.93 GB，frac 0.83，slack = 78.93 × 0.17 = 13.42 GB，日志里 Memory pool end 那一行的 avail 是 13.45 GB，对得上。
 
@@ -107,7 +107,7 @@ slack 里要装的东西有：prefill 和 decode 的图（这里 0.41 + 0.63 GB�
 
 OOM 的文字分两种：Prefill out of memory 是一个 prefill batch 的激活放不下，先降 chunk；Decode out of memory 在 :613，是 decode 时 KV 不够又退不出请求，先降 max_running_requests 或 frac{r("docs_tune")}。
 
-## 2.3 准入：调度器按 max_tokens 给在跑请求留空间
+### 2.3 准入：调度器按 max_tokens 给在跑请求留空间
 
 continuous batching 每一步都可以往 batch 里加新请求[[3]](https://www.usenix.org/conference/osdi22/presentation/yu)，代价是调度器要猜：加进来的请求将来要吐多少 token，KV 够不够。SGLang 的猜法在 PrefillAdder 里。构造时先把在跑请求将来的输出扣掉[（schedule_policy.py:683）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/schedule_policy.py#L683)：
 
@@ -150,7 +150,7 @@ conservativeness 往下调也有反方向的风险。实际输出接近 max_toke
 
 ![usage 0.74 还在排队：在跑请求的预留输出已经超过了空闲空间](assets/17-tuning/fig-03.svg)
 
-## 2.4 max_running_requests：默认值几乎总是 2048 到 4096
+### 2.4 max_running_requests：默认值几乎总是 2048 到 4096
 
 不写 --max-running-requests 时，resolve_max_num_reqs 按 KV 池能装几条满上下文的请求估一个值[（kv_cache_configurator.py:3119）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/kv_cache_configurator.py#L3119)：tokens ÷ context_len × 512，夹在 2048 和 4096 之间，再不超过 tokens 的一半。
 
@@ -162,7 +162,7 @@ Qwen3-8B / H100 是 366,669 ÷ 40,960 × 512 = 4,583，取 4096。128k 上下文
 
 还有一个相邻的参数 --max-queued-requests，默认不限，队列满了新请求直接收到 The request queue is full（scheduler.py:3612），适合前面有重试和负载均衡的部署，用快速失败换掉长时间排队。
 
-## 2.5 chunk 和 mixed：一个管激活和块数，一个管 decode 会不会停
+### 2.5 chunk 和 mixed：一个管激活和块数，一个管 decode 会不会停
 
 chunked prefill 把一条长 prompt 切成 chunk 大小的块，每轮最多算一块，Sarathi-Serve 的论文论证了切块能把 prefill 的长尾摊开，前提是 decode 能搭在块上一起跑[[6]](https://arxiv.org/abs/2403.02310)。
 
@@ -174,7 +174,7 @@ decode 搭车要开 --enable-mixed-chunk，默认关[（fields/schedule.py:208�
 
 chunk 还连着 2.1 节的显存账。chunk 8192 改成 2048，单块的激活和 logits 都小了，Prefill out of memory 时官方第一个建议就是降到 4096 或 2048[[1]](https://docs.sglang.io/docs/advanced_features/hyperparameter_tuning)，H100 上还因为 10 GB 保底多出 7% 的 KV；改成 16384 则 KV 少四分之一，长 prompt 的块数从 4 降到 2，TTFT 只快了几毫秒，很少划算。--max-prefill-tokens（默认 16384）是一个 prefill batch 里所有请求的输入总量上限，和 chunk 一起决定一轮 prefill 有多重，一般不用动。
 
-## 2.6 decode 图上限：超过就走 eager
+### 2.6 decode 图上限：超过就走 eager
 
 decode 图按一组 bs 捕获：1、2、4、8、12，16 到 256 每隔 8，272 到 511 每隔 16，512 以上每隔 32，截到上限为止[（cuda_graph_hook.py:500）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/cuda_graph_hook.py#L500)。
 
@@ -188,13 +188,13 @@ batch 的 bs 落在两个桶之间就补齐到上面那个桶，超过上限就�
 
 torch.compile 是另一个方向的选项：--enable-torch-compile 对小模型、小 batch 有效，只编到 --torch-compile-max-bs，默认 32[（fields/exec\_.py:701）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/exec_.py#L701)，大 batch 的吞吐场景基本用不上。
 
-## 2.7 lpm 退回 FCFS 的条件
+### 2.7 lpm 退回 FCFS 的条件
 
 --schedule-policy 默认 fcfs[（fields/schedule.py:86）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/schedule.py#L86)。设成 lpm（最长前缀优先）时，调度器每轮按前缀命中长度给等待队列排序，让共享前缀的请求挨着进 batch，减少 radix cache 被冲掉的机会[[7]](https://arxiv.org/abs/2312.07104)。可 \_determine_active_policy 里有一个阈值[（schedule_policy.py:314）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/schedule_policy.py#L314)：队列超过 128 条（WAITING_QUEUE_PREFIX_MATCH_MAX，:137），LPM 和 HRRN 都退回 FCFS，源码注释写的理由是前缀匹配和排序太贵。
 
 这和需要 lpm 的时机正好错开：队列短的时候来一条进一条，排不排序差别不大；队列长到排序有意义的时候，策略已经退回了 FCFS。开头那段日志 89% 的时间队列超过 128 条，lpm 等于没开。退回 FCFS 以后 radix cache 照常工作，相同前缀照样命中，只是不再按命中长度插队。多副本部署时，前缀复用更依赖路由层：SGLang 的 Model Gateway 有 cache-aware 路由，把前缀相同的请求送到同一个副本[[8]](https://docs.sglang.io/docs/advanced_features/sgl_model_gateway)，比单副本里排序有效得多。
 
-## 2.8 日志里的字段和对应的指标
+### 2.8 日志里的字段和对应的指标
 
 调参用到的信号都在四类日志行里。启动行在 scheduler.py:1272，一次性给出 max_total_num_tokens、chunked_prefill_size、max_prefill_tokens、max_running_requests、context_len 和 available_gpu_mem。server_args 的完整字典在 engine.py:311。decode 图捕获完打一行 bs=[…]（cuda_graph_setup.py:789），最后一个数就是图上限。
 
@@ -206,7 +206,7 @@ Prefill batch 行多出 #new-seq、#new-token、#cached-token 和 #pending-token
 
 日志适合调参时逐行看，指标适合上线后做面板和告警[[10]](https://docs.sglang.io/docs/advanced_features/observability)。两者采样的时机相同，都按 decode_log_interval，40 步在 bs 300 时大约一秒一次，足够看稳态；看瞬时抖动要把间隔调小，代价是日志量。
 
-## 2.9 vLLM 的做法
+### 2.9 vLLM 的做法
 
 从 SGLang 切到 vLLM，或者在两边做公平对比，第一步是把参数对上。mem_fraction_static 对应 gpu_memory_utilization，但口径不同，mem_fraction_static 管静态占用，gpu_memory_utilization 管整实例。max_running_requests 对应 max_num_seqs。
 
@@ -223,7 +223,7 @@ vLLM 近来加了 --performance-mode，取 balanced、interactivity 或 throughp
 
 ![参数名能对上，口径要逐项核](assets/17-tuning/fig-04.svg)
 
-# 第 3 章 源码走读：从启动到每一步调度的 18 个落脚点
+## 第 3 章 源码走读：从启动到每一步调度的 18 个落脚点
 
 前 7 个按启动顺序排：显存分档、预留、图的预算、KV 池的 slack、max_running、启动行、图的 bs 列表。中间 8 个按一轮调度排：准入预留、新请求的门槛、策略回退、ratio 的衰减和复位、retract、mixed chunk。最后 3 个是日志、usage 的口径和压测工具的默认值。行号都对应主干 8fabf5e。
 
@@ -252,13 +252,13 @@ vLLM 近来加了 --performance-mode，取 balanced、interactivity 或 throughp
 
 改 conservativeness 和 max_tokens 之前，先在 8、10、12 三处确认改的是哪一项。指标的定义在 [metrics_collector.py:365](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/observability/metrics_collector.py#L365) 一带，retract 的计数在 :559 和 :564，延迟直方图在 :838（排队）、:2041（TTFT）和 :2051（ITL）。
 
-# 第 4 章 实验：用配套脚本从日志倒推一组参数
+## 第 4 章 实验：用配套脚本从日志倒推一组参数
 
 配套目录有两个脚本。parse_log.py 读服务日志，tune_sim.py 在改参数之前算账。parse_log 的解析规则按 8fabf5e 的日志格式写：启动行、server_args 字典、decode 图的 bs 列表、Prefill 和 Decode batch 的全部字段、retract、OOM、reduced 和 Capping 警告，诊断阈值来自官方调参文档[[1]](https://docs.sglang.io/docs/advanced_features/hyperparameter_tuning)和源码里的常量。
 
 tune_sim 里从源码移植的是显存分档和预留公式、resolve_max_num_reqs、req_to_token 的尺寸、图的 bs 列表和显存，准入那部分复用 [SGL-05｜原理｜调度器：waiting、running 与 KV 预算](./05-scheduler.md) 的调度器模拟，chunk 和图的时间线复用 [SGL-06｜原理｜Chunked prefill：切块大小、mixed chunk 与 TTFT / ITL 的取舍](./06-chunked-prefill.md) 和 [SGL-09｜原理｜Overlap 调度与 CUDA Graph：把 CPU 开销藏到 GPU 后面](./09-overlap-cudagraph.md)；估算的是一步前向和 kernel 发射的时间，4.7 节讲怎么换成真机的数。两份样例日志 sample_before.log 和 sample_after.log 按 8fabf5e 的格式构造，数值来自开头那次调参。
 
-## 4.1 读一段调参前的日志
+### 4.1 读一段调参前的日志
 
 ```bash
 cd zero-to-sglang/17-tuning
@@ -292,7 +292,7 @@ python3 parse_log.py sample_before.log
 
 GRAPH_FALLBACK 按 graph=False 那些行 running 的 p90（311）向上取到 32 的倍数，给 320。这三个建议值都是一轮的起点，4.6 节会看到图上限最后没用 320。--json 输出同样的内容，stats 里多出 graph_false_p90、queue_over_lpm 这些中间量，方便接到自己的脚本里。
 
-## 4.2 显存：frac 的自动值和每一档换多少
+### 4.2 显存：frac 的自动值和每一档换多少
 
 ```bash
 python3 tune_sim.py                    # 默认 --scenario tier
@@ -355,7 +355,7 @@ python3 tune_sim.py --scenario frac
 
 左边是 KV 池随 frac 线性涨，每格 5,756 个 token；右边是启动余量随 frac 线性降，每格 0.79 GB，颜色是档位。线上从绿色那一段的左端起步，压测稳定再往右挪一格。
 
-## 4.3 max_running_requests：默认值和显存
+### 4.3 max_running_requests：默认值和显存
 
 ```bash
 python3 tune_sim.py --scenario running
@@ -380,7 +380,7 @@ python3 tune_sim.py --scenario running
 
 六个场景里默认值有两个结果：池子大的 4096，池子小或上下文长的 2048。4090 的池子只有 8,813 个 token，默认值照样是 2048，远超过池子能装下的请求数，真正限制并发的是准入。手动给的值只在超过 tokens 一半时被压，最后一行 6000 个 token 给 4096，压到 3000，日志打 reduced。req_to_token 那一列在启动行之前就从 slack 里扣掉了：128k 上下文的 Llama 默认 2048 条已经是 1 GB，手动写成 4096 就是 2 GB，启动余量跟着少。
 
-## 4.4 准入：max_tokens 和 conservativeness 的两个方向
+### 4.4 准入：max_tokens 和 conservativeness 的两个方向
 
 ```bash
 python3 tune_sim.py --scenario admit --dump
@@ -435,7 +435,7 @@ max_tokens 未设置和 4096 几乎一样，因为准入按 4096 截断估。第
 
 左边两组柱子是早停负载的 usage 和吞吐，max_tokens 设准比改 conservativeness 有效；右边是长输出负载，conservativeness 越低 retract 越多。看日志时这两种情况的信号不同：短输出负载是 usage 低且排队，长输出负载是 retract 行频繁出现。
 
-## 4.5 chunk、mixed 和图上限
+### 4.5 chunk、mixed 和图上限
 
 ```bash
 python3 tune_sim.py --scenario chunk
@@ -494,7 +494,7 @@ graph 场景回答「graph=False 要不要管」。qwen3-8b 单卡这一组全�
 
 左边是 chunk 和 mixed 的八种组合下的 ITL 最大值，括号里是 KV token；右边是十二种组合下 eager 比 graph 慢多少，只有发射比前向长的那几格是红的。
 
-## 4.6 三轮调参的记录
+### 4.6 三轮调参的记录
 
 第 0 轮的诊断给了三条建议，我们按「显存、准入、图」分三轮改，每轮跑同一份压测，日志交给 parse_log，数抄进 tuning_record.md。第 1 轮 frac 0.83 改成 0.89，lpm 改回 fcfs（反正没生效，fcfs 少一次排序）。第 2 轮 conservativeness 改成 0.3，客户端 max_tokens 改成 768。第 3 轮在第 2 轮的日志上重新跑 parse_log，准入放开以后 graph=False 那些行 running 的 p90 落进 352 到 384 之间，向上取到 32 的倍数，图上限给 384。最后一轮的日志：
 
@@ -531,7 +531,7 @@ python3 parse_log.py sample_after.log
 
 > 💡 **实验记录**：两个脚本的全部场景、命令和期望输出见 [README.md](../17-tuning/README.md)，调参记录模板见 [tuning_record.md](../17-tuning/tuning_record.md)，83 个边界用例见 [test_tuning.py](../17-tuning/test_tuning.py)，包括真机和模拟两种时间戳、带 DP 标签的行、CPU 上的启动行、chunk 关掉时的写法、Mamba 的 retract 行、测试用的 retraction 不计数、prefill 图和 decode 图的区分、OOM、reduced、Capping 和 400 拒绝的识别、server_args 的字典和旧版 repr 两种写法、SWA 和 Mamba 的分池 usage、空闲行不进统计、retract 频率在没有时间戳时的退化、graph 分组和图上限取整到 32、各档余量的诊断、队列空时不报准入、running 顶格、retract 频繁时不报 USAGE_OK、lpm 回退、投机解码接受长度偏低，以及 tune_sim 的 resolve_max_num_reqs 上下界、frac 单调、两种负载下准入的方向、图掉回 eager 只在发射受限时变慢、sim_admit.log 回读以后诊断不变。
 
-## 4.7 在真机上校准
+### 4.7 在真机上校准
 
 模拟里估的数有两类：一步前向和 kernel 发射的时间、slack 里 NCCL 和 workspace 占多少。前向和发射时间决定图上限值不值得调，slack 的构成决定 frac 能推到哪。下面这组命令在一台 H100 上把第 0 轮的情况复现出来，再按诊断改一轮。
 
@@ -568,9 +568,9 @@ python3 -m sglang.launch_server --model-path Qwen/Qwen3-8B --enable-metrics \
 
 不加 --disable-ignore-eos，前面的准入诊断都会失真。第三处是日志和指标的口径：sglang:token_usage 和 Decode batch 行的 token usage 是同一个数，都按 decode_log_interval 刷新[[9]](https://docs.sglang.io/docs/references/production_metrics)，面板上的 usage 曲线和 parse_log 的分位数对不上时，先看两边取的时间段是否一致。
 
-# 第 5 章：调过的参数和踩过的坑
+## 第 5 章：调过的参数和踩过的坑
 
-## 5.1 动过的参数
+### 5.1 动过的参数
 
 | 参数 | 默认 | 管什么 | 什么时候动它 |
 |-|-|-|-|
@@ -591,7 +591,7 @@ python3 -m sglang.launch_server --model-path Qwen/Qwen3-8B --enable-metrics \
 
 参数的完整说明见服务参数文档[[2]](https://docs.sglang.io/docs/advanced_features/server_arguments)，官方给的调参顺序和阈值见调参文档[[1]](https://docs.sglang.io/docs/advanced_features/hyperparameter_tuning)。这一组参数在显存上互相牵连：chunk 改了自动 frac 跟着变，图上限和 max_running 吃的是 slack，手动给了 frac 以后这些都要从 1 − frac 那一块里出，所以每次改完先看启动行的 max_total_num_tokens 和 available_gpu_mem。上线以后，running、queue、usage、吞吐和 retract 都有对应的 Prometheus 指标，面板和告警的做法见可观测性文档[[10]](https://docs.sglang.io/docs/advanced_features/observability)。
 
-## 5.2 踩过的坑
+### 5.2 踩过的坑
 
 > 💡 **踩过的坑**：**我们曾用 bench_serving 的默认参数测准入**。默认 ignore_eos 开着，每条请求都吐满 output_len，准入估算的 ratio 恒为 1，conservativeness 改多少都只影响一个很快衰减掉的初值。后来测早停负载时加了 --disable-ignore-eos，并且让请求里的 max_tokens 和实际输出长度分开，否则压出来的结论和线上相反。
 
@@ -619,7 +619,7 @@ python3 -m sglang.launch_server --model-path Qwen/Qwen3-8B --enable-metrics \
 
 > 💡 **踩过的坑**：**把 max_running_requests 写成 8192 图个保险**。它几乎从来不是并发的瓶颈，却决定 req_to_token 表的大小，长上下文下写大了直接吃掉一两 GB 的 slack。现在没有压 ITL 的需求就不写。
 
-## 5.3 我们的看法
+### 5.3 我们的看法
 
 调参这件事常被当成搜索问题：参数空间很大，跑一组压测、换一组参数、再跑一组。学术上也是这个路子，SCOOT 用贝叶斯优化在 vLLM 和 TensorRT-LLM 的参数空间里按 SLO 搜，再用随机森林学出哪些组合会启动失败或 OOM[[13]](https://arxiv.org/abs/2408.04323)；Vidur 先把引擎的每一步建成模拟器，在模拟器里搜部署配置，省掉大部分真机时间[[14]](https://arxiv.org/abs/2405.05465)。这两条路都有效，可它们解决的是「已经知道要调哪些参数、只是不知道取多少」。线上更常见的情况是，日志里已经写着答案，只是没人去读：启动余量 12 GB，usage 0.74 却排着两百条，graph=False 占六成五，每一条都直接对应一个参数和一个方向。
 
@@ -627,7 +627,7 @@ python3 -m sglang.launch_server --model-path Qwen/Qwen3-8B --enable-metrics \
 
 最后是尾延迟。这一篇的大部分改动是为了吞吐，可吞吐涨了，排队短了，ITL 却因为 batch 变大而变长，retract 也多了一点。Dean 和 Barroso 讲过，服务规模一大，用户感受到的是尾部，平均值说明不了什么[[15]](https://research.google/pubs/the-tail-at-scale/)；推理服务的尾部来自长 prompt 插队、retract 重算、eager 步和偶发的大 batch。所以调参记录里一定要有 TTFT 和 ITL 的 p99，每一轮的结论同时写吞吐涨了多少、尾巴变了多少，两者一起看才知道这一轮该不该留。
 
-# 第 6 章：上线核对和下一步
+## 第 6 章：上线核对和下一步
 
 > 📌 **上线前逐条核对**
 > - 启动行里的 available_gpu_mem 落在 5 到 8 GB；frac 是从自动值按 +0.01 步进推上来的，压测里混了业务最长的 prompt 和带 logprob 的请求，没有 OOM
@@ -643,7 +643,7 @@ python3 -m sglang.launch_server --model-path Qwen/Qwen3-8B --enable-metrics \
 
 下一步：[SGL-18｜实战｜可观测与 profiling：从指标到 kernel](./18-observability.md) 讲可观测与 profiling。这一篇读的是调度器每 40 步打一行的汇总日志，能指出哪类参数不对；可一步 decode 为什么是 29 ms 而不是 20 ms、哪个 kernel 慢、CPU 在哪里等 GPU，汇总日志回答不了。下一篇从 Prometheus 指标和请求级的时间戳讲到 torch profiler 和 Nsight Systems，把一次慢请求从 HTTP 入口追到具体的 kernel。
 
-# 参考文献
+## 参考文献
 
 按正文首次引用顺序编号，资料截至 2026 年 10 月底。源码以 sgl-project/sglang 主干提交 8fabf5e（2026 年 10 月 28 日）和 v0.5.22 发行版为准。
 

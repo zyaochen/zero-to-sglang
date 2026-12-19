@@ -2,7 +2,7 @@
 
 > 🎯 <p>**遇到的问题**：四台 H100 各跑一个 Qwen3-8B，前面挂一个网关，服务一个多轮对话产品：8 个应用各有一段 1000 到 3000 token 的 system prompt，每个会话聊 2 到 10 轮，每轮 prompt 都带着前面所有问答，中位数 3,548 token。</p><p>网关用 round_robin 时，96% 的会话被发到过不止一台机器，每换一台，前面几千 token 就要在新机器上重算，前缀命中率 58%，prefill 共算了 1,3.91M token，TTFT p99 2.04 s。换成 cache_aware，命中率 81%，prefill 少了一半多，TTFT p99 0.21 s，四台机器一样忙。</p><p>同一批机器给 RL 训练做 rollout，又是另一类问题。一步 32 个 prompt、每个采 8 条，输出中位数 1,214 token，最长那条写满 16,384，一半采样 26 s 就写完，最后 10% 的采样占了这一步 59% 的时间，后半段 batch 只剩个位数。</p><p>每步之间还要把新权重灌进引擎，Qwen3-235B 每卡 3.7 万个张量，一个张量发一次 HTTP 请求要 749 s，打成 1 GiB 的桶只要 8 s。这一篇拆两件事：多副本前面的路由怎么在缓存亲和和负载均衡之间取舍，SGLang 做 rollout 引擎时长尾和权重同步这两笔账怎么算、接口怎么调。</p><p>**主线**：多副本服务要在缓存亲和和负载均衡之间取舍，RL rollout 要对付长尾采样和权重同步；两笔账都决定 GPU 有多少时间在空转。</p><p>**读完这一篇**：能说清网关五种策略怎么挑机器、cache_aware 的阈值往哪边拧，按会话、前缀和负载给业务选策略。能理清一个 RL step 里暂停、更新权重、清缓存、恢复生成的调用顺序，估出权重同步要几秒，判断 APRIL 式超发截停值不值得用。</p><p>**代码**：<a href="../19-cluster-rl">zero-to-sglang/19-cluster-rl</a>。sim_router.py 模拟 4 个副本加一个网关，按 8fabf5e 的 policies 目录实现五种策略，能扫参数、中途摘机、算哈希环搬走多少 key。rollout_sim.py 模拟 GRPO rollout 的三种做法，估四种权重同步路径的耗时。单步耗时取自 [SGL-03｜上手｜指标与压测：TTFT、TPOT、ITL 与 goodput](./03-bench.md) 的服务模拟器，39 个测试用例，只用标准库，行号按主干 8fabf5e 核对。</p>
 
-# 导读：结论先行
+## 导读：结论先行
 
 1. **路由同时要两样东西**。同一前缀落同一台，前缀缓存才不白建；负载不偏，最忙那台才不拖尾。round_robin 和 power_of_two 只管负载，命中率掉到 58%。按会话头上环的 consistent_hashing 只管亲和，热会话扎堆，TTFT p99 最差。cache_aware 和带负载上限的 prefix_hash 两样都管，TTFT p99 降到 0.2 s。
 2. **cache_aware 先看失衡再看匹配**。在途请求数的差超过 abs、最大又超过最小的 rel 倍，就去最闲的台；否则匹配率超过 cache_threshold 去匹配最长的台，不然也去最闲的台。abs 拧太大会把热前缀全压在一台上，TTFT p99 涨到 16.7 s；cache_threshold 拧到 0.9 等于退化成最少在途。
@@ -16,7 +16,7 @@
 
 **📎 与系列其他文档的分工**：RL 算法和训练侧架构不在本系列范围内，这里只讲 SGLang 作为 rollout 引擎要提供什么。前缀缓存怎么匹配、驱逐，见 [SGL-08｜原理｜RadixAttention：基数树的匹配、插入、加锁与驱逐](./08-radix-attention.md)。调度器的准入和 retract，见 [SGL-05｜原理｜调度器：waiting、running 与 KV 预算](./05-scheduler.md)。PD 分离和它的路由，见 [SGL-15｜原理｜PD 分离：prefill 和 decode 拆到两组卡上](./15-pd-disagg.md)。多副本的指标怎么采、怎么对，见 [SGL-18｜实战｜可观测与 profiling：从指标到 kernel](./18-observability.md)。压测方法，见 [SGL-03｜上手｜指标与压测：TTFT、TPOT、ITL 与 goodput](./03-bench.md)。这一篇只讲网关层和 RL 接口层，单台引擎内部的机制回到这些篇。
 
-# 第 1 章 问题：一台变多台，一次推理变成一个训练循环
+## 第 1 章 问题：一台变多台，一次推理变成一个训练循环
 
 副本数上来、或者接上 RL 框架以后，常见的情形：
 
@@ -46,9 +46,9 @@
 | rollout 后半段 GPU 空转，超发截停的收益和代价 | 2.7、4.5 |
 | 换权重要多久，慢在哪 | 2.8、4.6 |
 
-# 第 2 章 原理：网关路由策略与 RL 循环中的引擎接口
+## 第 2 章 原理：网关路由策略与 RL 循环中的引擎接口
 
-## 2.1 路由要兼顾的两件事：前缀落在哪台，最忙那台多忙
+### 2.1 路由要兼顾的两件事：前缀落在哪台，最忙那台多忙
 
 单台 SGLang 里，RadixCache 把见过的前缀留在显存里，下一条请求只要前缀对得上，就跳过那一段 prefill（[SGL-08｜原理｜RadixAttention：基数树的匹配、插入、加锁与驱逐](./08-radix-attention.md)）。副本一多，每台的树各管各的，网关不知道哪台缓存了什么。多轮对话里第二轮的 prompt 是 system prompt 加第一轮问答加新问题，如果第二轮被发到另一台，前面几千 token 要在那台上从头算。4.1 节的负载里，round_robin 让 96% 的会话跨过台，命中率 58%；同一份负载、只要同会话尽量回原台，命中率就到 80% 以上，prefill 总量少一半。
 
@@ -58,7 +58,7 @@ Preble 把这个问题形式化成多 GPU 上的 prompt 调度，按前缀命中
 
 网关挑台的入口在 [router.rs:134](https://github.com/sgl-project/sglang/blob/8fabf5e/sgl-model-gateway/src/routers/http/router.rs#L134) 的 select_worker_for_model：先拿到这个模型的全部 HTTP worker，再用 is_available() 滤一遍，健康检查失败或熔断器打开的台都不进候选；剩下的交给策略。策略返回 None 时，路由直接回 503 no_available_workers（:287-291）。请求失败按指数退避重试，命令行默认最多 5 次、初始 50 ms、乘数 1.5，熔断器连续失败 10 次打开、60 s 后半开试探（[main.rs:363](https://github.com/sgl-project/sglang/blob/8fabf5e/sgl-model-gateway/src/main.rs#L363)、:388）。网关的完整用法见官方文档[[3]](https://docs.sglang.io/docs/advanced_features/sgl_model_gateway)。
 
-## 2.2 round_robin 和 power_of_two：只看负载，看的还是旧负载
+### 2.2 round_robin 和 power_of_two：只看负载，看的还是旧负载
 
 round_robin 就是一个原子计数器对健康台数取模[（round_robin.rs:31）](https://github.com/sgl-project/sglang/blob/8fabf5e/sgl-model-gateway/src/policies/round_robin.rs#L31)，不看负载也不看内容。power_of_two 来自 Mitzenmacher 的经典结果：n 个球随机扔进 n 个桶，最满的桶约有 log n / log log n 个；每次随机看两个桶、扔进轻的那个，最满的桶降到 log log n / log 2 加常数，多看一个选择换来指数级的改善[[4]](https://doi.org/10.1109/71.963420)。网关的实现在 [power_of_two.rs:105](https://github.com/sgl-project/sglang/blob/8fabf5e/sgl-model-gateway/src/policies/power_of_two.rs#L105)：随机挑两台不同的，比较负载，小于等于时取第一台。
 
@@ -68,7 +68,7 @@ round_robin 就是一个原子计数器对健康台数取模[（round_robin.rs:3
 
 环境变量 SGLANG_ROUTER_P2C_LOAD_METRIC 可以把口径换成 requests（先比在途数，平局再比 token）或 least_requests（在所有有轮询数据的台里挑最少的），但改不了「轮询数据 5 s 才刷新一次」这件事。负载变化快、请求长短差异大的业务，power_of_two 的收益比教科书里小得多。
 
-## 2.3 哈希环：扩缩容只搬 1/N 的 key，热点要靠负载上限
+### 2.3 哈希环：扩缩容只搬 1/N 的 key，热点要靠负载上限
 
 按会话固定到一台，最直接的办法是 hash(key) % N，可 N 一变几乎所有 key 都换台：4 台加到 5 台，80% 的会话落点变了，缓存全部作废。Karger 等人提出的一致性哈希把机器和 key 都哈希到同一个环上，key 顺时针找到的第一台机器就是它的归属；加一台机器只接走它在环上那一段的 key，期望搬走 1/(N+1)[[5]](https://doi.org/10.1145/258533.258660)。4.4 节实测 4 台扩到 5 台搬 20.6%，取模搬 79.7%。
 
@@ -80,7 +80,7 @@ SGLang 的 consistent_hashing 策略按请求头找 key（[consistent_hashing.rs
 
 ![一致性哈希扩缩容只搬约 1/N 的会话，取模几乎全搬](assets/19-cluster-rl/fig-02.svg)
 
-## 2.4 prefix_hash：前 256 个 token 上环，再加 1.25 倍负载上限
+### 2.4 prefix_hash：前 256 个 token 上环，再加 1.25 倍负载上限
 
 prefix_hash 不看请求头，取请求前 prefix_token_count 个 token（默认 256）做 xxh3 哈希，在同一个 150 虚节点的环上找台（[prefix_hash.rs:107](https://github.com/sgl-project/sglang/blob/8fabf5e/sgl-model-gateway/src/policies/prefix_hash.rs#L107)）。找到以后用 load_ok 检查负载（:117）：平均负载按（总在途数 + 1）÷ 台数算，再乘 load_factor（默认 1.25），目标台不超过这个数就用它，超过了就在没超载的台里挑在途最少的。这就是有界负载一致性哈希的简化版，只是溢出时没有顺着环找下一台，直接挑最闲的。
 
@@ -90,7 +90,7 @@ HTTP 路由传给策略的 tokens 是 None（router.rs:176，注释原文是「H
 
 4.1 节里，按应用亲和加 1.25 倍上限，命中率 78%，有 858 条请求（约 10%）因为目标台超载被改投，四台的请求数是 2241、2287、2346、1939，TTFT p99 0.22 s，和 cache_aware 几乎一样。它比 cache_aware 便宜：网关不用维护一棵树，每条请求只算一次哈希。
 
-## 2.5 cache_aware：网关自己维护一棵近似树，先判失衡再看匹配
+### 2.5 cache_aware：网关自己维护一棵近似树，先判失衡再看匹配
 
 cache_aware 是 SGLang v0.4 引入的缓存感知负载均衡，LMSYS 的测试里它把吞吐提高到 1.9 倍、命中率提高到 3.8 倍[[7]](https://www.lmsys.org/blog/2024-12-04-sglang-v0-4/)。网关看不到副本里真实的 RadixCache，于是自己按请求原文（字符，不是 token）维护一棵近似基数树，每个节点记着哪些台（tenant，用 worker 的 URL 表示）最近见过这段文本（[tree.rs:362](https://github.com/sgl-project/sglang/blob/8fabf5e/sgl-model-gateway/src/policies/tree.rs#L362)）。
 
@@ -112,7 +112,7 @@ Rust 库里 CacheAwareConfig::default() 是 0.5 / 32 / 1.1 / 30 s / 10000（[pol
 
 ![cache_aware 先判失衡再看匹配，三套默认值不一样](assets/19-cluster-rl/fig-03.svg)
 
-## 2.6 RL 循环里的 SGLang：一组采样、一套控制接口
+### 2.6 RL 循环里的 SGLang：一组采样、一套控制接口
 
 GRPO 对每个 prompt 采一组 G 条回答，用组内奖励的均值和标准差把每条的奖励归一化成优势，不再需要价值网络[[8]](https://arxiv.org/abs/2402.03300)。对推理引擎来说，这意味着每个 RL step 要生成 P × G 条采样，同组的 G 条共享 prompt（前缀缓存正好用上），而且一组必须凑齐才能算优势。DeepSeek-R1 以后，推理类任务的输出越来越长，rollout 占掉了 RL 训练的大部分时间，APRIL 的作者测到 90% 以上[[9]](https://arxiv.org/abs/2509.18521)。
 
@@ -132,7 +132,7 @@ update_weights_from_tensor 和 update_weights_from_distributed 必须在 begin �
 
 /update_weight_version 的 abort_all_requests 默认是 True，在 retract 之后单独调它，会把撤回队列里等着续写的请求一起中止，版本号随更新接口的 weight_version 参数一起给。
 
-## 2.7 长尾：最后 10% 的采样占一半以上的时间
+### 2.7 长尾：最后 10% 的采样占一半以上的时间
 
 同步 rollout 发出 P × G 条请求，等全部写完才交给训练。输出长度大致是对数正态，难题整组都长，少数采样会一直写到 max_new_tokens。开头 batch 很大，decode 一步摊到很多条请求上；随着短的写完，batch 越来越小，而 decode 一步的耗时主要是读一遍权重，bs 从 141 掉到 5，每步时间几乎不变，有效吞吐掉了几十倍。4.5 节的第一步里，一半采样 26 s 写完，最后一条到 218 s，最后 10% 的采样占了 59% 的时间。
 
@@ -144,7 +144,7 @@ APRIL（Active Partial Rollouts）的办法是超发、截停、回收：每步�
 
 还有一个省事的做法是截停后直接丢掉没写完的采样，不回收。吞吐几乎没涨（4.5 节只有 +5%），因为丢掉的 token 白算了；更糟的是长答案系统性地进不了训练批，训练批平均长度从 2,067 掉到 1,256，模型会被推向写短。
 
-## 2.8 权重同步：带宽给下限，调用次数决定上限
+### 2.8 权重同步：带宽给下限，调用次数决定上限
 
 RL 文档把 refit 分成三条路（[sglang_for_rl.mdx:106](https://github.com/sgl-project/sglang/blob/8fabf5e/docs/docs/advanced_features/sglang_for_rl.mdx#L106)）。disk：训练端存一份 checkpoint，引擎 /update_weights_from_disk 读进来，最慢，但训练和推理之间只靠文件系统耦合，引擎可以随时加减，适合弹性和高可用。tensor：co-located 时训练进程和引擎在同一张卡上，把张量的句柄序列化后交给引擎，不走网络。
 
@@ -158,7 +158,7 @@ Moonshot 开源的 checkpoint-engine 是这条路做到极致的样子：权重�
 
 它的 README 给了几组实测，按每卡字节数反推，单机 8 卡每卡有效带宽 7.6 到 9.4 GB/s，两机 16 卡 4.1 到 4.5 GB/s，4.6 节的估算就用这组数校准。和 NVLink 几百 GB/s 的标称值比，这个数说明 refit 的瓶颈在 H2D 和 reload，优化方向是流水和重叠，不是换更快的互联。
 
-## 2.9 vLLM 的做法
+### 2.9 vLLM 的做法
 
 RL rollout 需要推理引擎让出显存、接收新权重。vLLM 的 sleep mode 分两级：level 1 把权重卸到 CPU、丢弃 KV，醒来时拷回；level 2 权重和 KV 都丢，醒来后要通过 collective_rpc 调 reload_weights 重新加载[[19]](https://docs.vllm.ai/en/latest/features/sleep_mode.html)。
 
@@ -174,7 +174,7 @@ level 1 适合权重不变、只是暂时让出显存的场景，level 2 适合�
 
 ![让出显存和更新权重的两套接口](assets/19-cluster-rl/fig-04.svg)
 
-# 第 3 章 源码走读：网关和 RL 接口的 18 个位置
+## 第 3 章 源码走读：网关和 RL 接口的 18 个位置
 
 前 10 个在 sgl-model-gateway：挑台入口、在途计数、五种策略、哈希环、近似树和三套默认值；后 8 个在 sglang 引擎：RL 用到的 HTTP 接口、请求结构、暂停和 flush 的判定、权重会话和按桶接收。行号都对应主干 8fabf5e。
 
@@ -203,13 +203,13 @@ level 1 适合权重不变、只是暂时让出显存的场景，level 2 适合�
 
 第二遍顺着一个 RL step 读 11、12、14、16、17、15：暂停时 retract 把请求撤回，begin 开会话，distributed 按桶收权重，end 收尾，更新接口顺带调 flush，flush 判断引擎是不是空了。把这六处的返回值连起来，2.6 节列的几种失败都能在代码里找到出处。
 
-# 第 4 章 实验：用两个模拟器算路由和 rollout 的账
+## 第 4 章 实验：用两个模拟器算路由和 rollout 的账
 
 配套目录有两个模拟器。sim_router.py 模拟 4 台 Qwen3-8B / H100 和一个网关：8 个应用各有一段 system prompt，热度按 Zipf 分布，会话按泊松过程到达，每个会话 2 到 10 轮，下一轮在上一轮答完、隔一段思考时间后才发。
 
 副本带按 16 token 一块近似的 RadixCache、prefill 优先调度和 KV 准入，网关按 8fabf5e 的 policies 目录实现五种策略。rollout_sim.py 模拟一台引擎上的 GRPO rollout 和权重同步的耗时。单步耗时取自 [SGL-03｜上手｜指标与压测：TTFT、TPOT、ITL 与 goodput](./03-bench.md) 的服务模拟器（Roofline 下限加固定开销），绝对值和真机有出入，策略之间的相对关系和量级可信。
 
-## 4.1 五种策略，同一份负载
+### 4.1 五种策略，同一份负载
 
 ```bash
 cd zero-to-sglang/19-cluster-rl
@@ -239,7 +239,7 @@ consistent_hashing 按会话头上环，会话一个都不跨，命中 80%。可
 
 cache_aware 那几行的分支统计说明了它是怎么做到的：93% 的请求走命中路径，7% 因为失衡被改投到最闲的台，低匹配一条都没有，因为多轮对话里 system prompt 就占了大头，匹配率总是高于 0.3。网关树估的匹配率 81%，副本上实际命中 81%，两边对得上；这个对齐在树太小或副本 KV 太小时会失效，4.2 节的 tree=200k 就是例子。跨台的 22% 是它为了均衡主动让出去的，命中率只比完全不跨的 consistent_hashing 高一点，尾延迟低一个数量级。
 
-## 4.2 cache_aware 的三个参数往哪边拧
+### 4.2 cache_aware 的三个参数往哪边拧
 
 ```bash
 python3 sim_router.py --sweep
@@ -273,7 +273,7 @@ cache_threshold 取 0.1 和 0.5 和默认 0.3 完全一样，多轮对话的匹�
 
 max_tree_size 设成 20 万字符，相当于每台只记得几十个会话，树估的匹配率掉到 67%，比实际低，网关以为没缓存就往别处发，会话跨台 42%，命中率 77%。默认的 2^26 字符（约 6700 万）对单个模型绰绰有余；真要调小，盯着树估匹配率和副本 cache_hit_rate 的差，差开了就是树太小。
 
-## 4.3 摘掉一台：哪种策略的缓存活下来
+### 4.3 摘掉一台：哪种策略的缓存活下来
 
 ```bash
 python3 sim_router.py --remove
@@ -292,7 +292,7 @@ python3 sim_router.py --remove
 
 扩容是反过来的过程。consistent_hashing 新加一台只接走约 1/N 的会话；cache_aware 的新台树是空的，新会话会因为在途最少被分过去，老会话仍然跟着树走，新台要等一段时间才热起来。真机上加减台用网关的 POST /workers 和 DELETE /workers/{id}，不用重启网关。
 
-## 4.4 哈希环：搬走多少 key，虚节点要几个
+### 4.4 哈希环：搬走多少 key，虚节点要几个
 
 ```bash
 python3 sim_router.py --ring
@@ -309,7 +309,7 @@ python3 sim_router.py --ring
 
 2 万个会话 key，4 台加到 5 台，环上 20.6% 的 key 换了台，理想值是 1/5；取模换了 79.7%，也就是几乎所有会话的缓存都作废。减台时环上只搬走被摘那台的 key，24.2% 对理想的 25%。8 台加到 9 台，环搬 10.7%，取模搬 88.7%，台数越多差距越大。下面一行是虚节点的作用：每台 1 个点时最忙一台的 key 数是平均的 2.54 倍，150 个降到 1.07 倍，再加到 1000 个也只到 1.02，150 是查找开销和均衡之间的一个合理点。
 
-## 4.5 rollout 的长尾和超发截停
+### 4.5 rollout 的长尾和超发截停
 
 ```bash
 python3 rollout_sim.py
@@ -345,7 +345,7 @@ python3 rollout_sim.py
 
 最后一行是截停但不回收。吞吐只涨了 5%：超发的那部分算了一半就扔，1.14M token 白算。训练批平均长度掉到 1,256，写得长的采样一条都进不来，这是一种比 off-policy 更难察觉的偏差，奖励曲线可能看着正常，模型却在学着写短。
 
-## 4.6 换一次权重要多久
+### 4.6 换一次权重要多久
 
 ```bash
 python3 rollout_sim.py --sync-cost
@@ -374,7 +374,7 @@ Qwen3-235B-A22B 每卡 3.7 万个张量，每个张量单独一次 HTTP 调用�
 
 「逐张量一次调用」这一列是把所有张量的元数据放进一次请求、在 NCCL 组里逐个广播，每个张量只多 30 µs 的 NCCL 调用开销，和按桶几乎一样；它的问题在于引擎要为每个张量单独分配一块显存，碎片多、峰值高，按桶只需要一块。固定开销 20 ms、NCCL 调用 30 µs、桶 1 GiB 都是假设值，用自己的测量值重跑：rollout_sim.py --sync-cost --lat-call 5 --bucket-gb 2。
 
-## 4.7 在真机上验证
+### 4.7 在真机上验证
 
 模拟器给的是方向和量级，结论要回到真机上验证。路由这一半：起四个副本和一个网关，用 bench_serving 的 generated-shared-prefix 数据集造多轮共享前缀的负载，换策略各压一遍，对比各副本的 cache_hit_rate 和网关侧的 TTFT。
 
@@ -486,9 +486,9 @@ OK
 
 > 💡 **实验记录**：两个模拟器的全部参数和期望输出见 [README.md](../19-cluster-rl/README.md)，策略实现见 [sim_router.py](../19-cluster-rl/sim_router.py)，rollout 和权重同步见 [rollout_sim.py](../19-cluster-rl/rollout_sim.py)，39 个用例见 [test_cluster.py](../19-cluster-rl/test_cluster.py)，包括 cache_aware 的失衡覆盖匹配、失效租户的删除、power_of_two 在 token 平局时退回在途数并取第一台、哈希环摘台时只有被摘那台的 key 移动、超发截停的采样混入两个版本、不回收时训练批偏短。
 
-# 第 5 章：调过的开关和踩过的坑
+## 第 5 章：调过的开关和踩过的坑
 
-## 5.1 碰过的开关
+### 5.1 碰过的开关
 
 | 开关 | 默认 | 管什么 | 什么时候动它 |
 |-|-|-|-|
@@ -509,7 +509,7 @@ OK
 
 引擎参数的完整说明见服务参数文档[[20]](https://docs.sglang.io/docs/advanced_features/server_arguments)，网关参数见网关文档[[3]](https://docs.sglang.io/docs/advanced_features/sgl_model_gateway)，RL 相关接口的字段见 RL 文档[[14]](https://docs.sglang.io/docs/advanced_features/sglang_for_rl)。这组开关分两半：网关那一半只改请求落在哪台，不动副本内部，可以在线换策略对比；RL 那一半改的是引擎的状态，pause 模式、flush 和版本号三者的组合决定一次 refit 会不会悄悄留下旧 KV 或中止该续写的请求，换之前先在一台引擎上按 4.7 节的顺序手动走一遍。
 
-## 5.2 踩过的坑
+### 5.2 踩过的坑
 
 > 💡 **踩过的坑**：**我们照抄了文档的调参例子**。官方文档参数表里 cache_threshold 是 0.3，调参例子写的是 0.5 / 32 / 1.5 / 120，Rust 库默认又是 0.5 / 32 / 1.1 / 30 / 10000。现在先确认用哪种方式起网关，再决定写不写这几个参数，写了就全写，不只改一个。
 
@@ -535,7 +535,7 @@ OK
 
 > 💡 **踩过的坑**：**开了超发截停却不做 off-policy 修正**。超发 50% 时训练批里约一半 token 出自旧权重。后来训练端读 meta_info.weight_versions，按版本做重要性采样截断，并限制最大滞后。
 
-## 5.3 我们的看法
+### 5.3 我们的看法
 
 路由这层最容易被当成配置项，选一个策略名就完事。从源码看，五种策略的差别在于各自拿得到什么输入：power_of_two 只有 5 s 前的快照，prefix_hash 只在 gRPC 下有 token，consistent_hashing 依赖客户端带对请求头，cache_aware 看的是网关自己记的账，不是副本的真实缓存。选策略之前先问一句「这个策略在我们的部署方式下拿到的是什么数」，4.1 节那几种失效都能提前避开。
 
@@ -547,7 +547,7 @@ RL 这一半，我们的判断是 rollout 的瓶颈会长期是长尾，而不�
 
 > 💡 **2026-12 万亿 RL 底座前沿对照（Forge V2.0）**：在 2.74T 多模态 28 专家 RL + MOPD 规模下，MiniMax-M4 的 Forge V2.0 在本章讨论的四个痛点上都给出了激进解法[[28]](https://arxiv.org/abs/2612.11484)：① 多教师切换用 **Delta 专家热切换**（增量仅占全量 1%–10%，3T 模型切换 <10 秒）加约 7 秒 HBM 常驻快速恢复；② 共享前缀分支用 **Tree-MSA** 与主路径优先打包减少重复计算；③ 用 **Rollout 驱动的 EPLB** 实时重排热点专家（训练 +15%、解码 +18%、预填充 +6%）；④ 针对投机解码草稿在在线 RL 中的漂移，用 **DSpark 锚点重放（RAR）** 把期望接受长度稳在 4.4–4.6（阻止从 4.42 退化到 4.23）。
 
-# 第 6 章：上线核对和下一步
+## 第 6 章：上线核对和下一步
 
 > 📌 **上线前逐条核对**
 > - 确认网关的启动方式（Rust 二进制、Python 启动器、库嵌入），cache_aware 的阈值显式写全，没有依赖哪一套默认值
@@ -563,7 +563,7 @@ RL 这一半，我们的判断是 rollout 的瓶颈会长期是长尾，而不�
 
 下一步：[SGL-20｜前沿｜42 天主干复盘：缓存寻址、PD 状态与投机解码的组合边界](./20-contrib.md) 是一篇前沿复盘。前面十九篇都在主干的某个提交上对过行号，我们手里已经有一张从入口到 kernel 的地图；最后一篇拿这张地图去读 42 天里合进主干的两千多个提交，看缓存寻址、PD 状态和投机解码这三处怎样一起变化，每个新开关的前提和代价是什么，同期 vLLM 又是怎么做的。读完它，就能用同样的方法跟踪之后每个月的主干。
 
-# 参考文献
+## 参考文献
 
 按正文首次引用顺序编号，资料截至 2026 年 10 月底。源码以 sgl-project/sglang 主干提交 8fabf5e（2026 年 10 月 28 日）和 v0.5.22 发行版为准。
 

@@ -12,7 +12,7 @@
 >
 > **代码**：[zero-to-sglang/12-quantization](../12-quantization)。quant_sim.py 用纯 Python 实现三种低精度格点、十种权重格式、AWQ 和 GPTQ。resolve_sim.py 移植 --quantization 解析链、Marlin 检查和各代 GPU 的 FP8 kernel 选择。mem_sim.py 算位宽、体积和 KV 容量，和四个真实 checkpoint 对账，偏差都在 0.1% 以内。只用标准库，行号按主干 8fabf5e 核对。
 
-# 导读：结论先行
+## 导读：结论先行
 
 1. **格点的形状决定误差的形状**。FP8 E4M3 的格点按指数分布，每个 2 的幂区间 8 个值，相对步长固定 12.5%，所以 scale 取逐张量、逐通道还是 128×128 块，权重误差几乎一样。INT8 是均匀格点，离群值一把 scale 拉大，小数值就没精度了。4 bit 档只有 16 个格点，误差几乎全看缩放块多小。
 2. **算法补偿看输出，不看权重**。GPTQ 把先量化的列留下的误差按 Hessian 摊给后面的列。AWQ 按激活幅度放大显著通道再量化。SmoothQuant 把激活的离群幅度挪一部分给权重。三者都要校准数据，量出来的 checkpoint 和直接舍入（RTN）相比，输出误差能降三到五成。
@@ -26,7 +26,7 @@
 
 **📎 与系列其他文档的分工**：本篇讲 SGLang 怎么识别一个量化 checkpoint、选哪个 kernel、怎么验精度，量化算法只讲到能读懂格式为止。KV 池的大小怎么从显存推出来，见 [SGL-07｜原理｜内存池与页表：req_to_token、token_to_kv 与 page size](./07-memory-pool.md)。FP8 块量化的 128 整除怎么限制 TP 的切法，[SGL-11｜原理｜并行：TP、DP Attention、EP 怎么组合](./11-parallelism.md) 讲过，这里补上 Marlin 的那一份。注意力后端对 FP8 KV 的支持，见 [SGL-10｜原理｜注意力后端：FlashInfer、FA3、Triton、TRTLLM 怎么选、怎么接进 CUDA Graph](./10-attention-backend.md)。投机解码的草稿模型用低精度能不能省，留给 [SGL-13｜原理｜投机解码：EAGLE、MTP、NGRAM 怎么选、怎么调](./13-speculative.md)。
 
-# 第 1 章 问题：同一个模型，换个格式差出几倍
+## 第 1 章 问题：同一个模型，换个格式差出几倍
 
 线上常见的情形：
 
@@ -56,9 +56,9 @@
 | INT4 的 decode 加速为什么随 batch 掉 | 2.11、4.13 |
 | 给一个模型和一组卡，该选哪种格式 | 2.12 |
 
-# 第 2 章 原理：量化误差来源与 SGLang 的 kernel 选择
+## 第 2 章 原理：量化误差来源与 SGLang 的 kernel 选择
 
-## 2.1 三种小浮点：格点按指数分布
+### 2.1 三种小浮点：格点按指数分布
 
 FP8 有两种编码。E4M3 是 4 位指数、3 位尾数，去掉了无穷大，把编码空间留给有限值，最大到 448；E5M2 是 5 位指数、2 位尾数，保留 IEEE 的无穷和 NaN，最大到 57344。NVIDIA、Arm 和 Intel 的联合提案建议权重和激活用 E4M3，梯度用 E5M2[[2]](https://arxiv.org/abs/2209.05433)。推理里几乎只用 E4M3，E5M2 只在 KV cache 上作为一个不需要 scale 的选项出现。
 
@@ -66,7 +66,7 @@ FP8 有两种编码。E4M3 是 4 位指数、3 位尾数，去掉了无穷大，
 
 E2M1 是 4 bit 浮点，非负值只有 0、0.5、1、1.5、2、3、4、6 八个。它单独拿来存权重没法用，只能配小块缩放：每 16 或 32 个元素共享一个 scale，块内的数先除以 scale 再舍入到这 8 个格点上。块越小，scale 越贴近这一小段数的范围，误差越低，代价是 scale 本身占的位宽。这就是 MX 格式和 NVFP4 的思路[[3]](https://arxiv.org/abs/2310.10537)[[4]](https://developer.nvidia.com/blog/introducing-nvfp4-for-efficient-and-accurate-low-precision-inference/)，2.6 节展开。
 
-## 2.2 粒度和离群值：INT8 逐张量失效的原因
+### 2.2 粒度和离群值：INT8 逐张量失效的原因
 
 LLM.int8() 发现，模型规模到 6.7B 左右以后，隐藏状态里会系统性地出现少数幅度极大的特征维，这些维度在几乎所有层、所有 token 上都大[[5]](https://arxiv.org/abs/2208.07339)。对 INT8 逐张量量化来说这是灾难：scale 由最大值决定，离群维把 scale 拉大几十倍，普通维只剩两三个有效 bit。LLM.int8() 的办法是混合精度分解，离群维用 FP16 乘，其余 99.9% 用 INT8 乘。这条路精度好，但速度不行，后来的工作基本都在想怎么不拆矩阵也能扛住离群值。
 
@@ -74,25 +74,25 @@ LLM.int8() 发现，模型规模到 6.7B 左右以后，隐藏状态里会系统
 
 ![同样 8 bit，INT8 逐张量误差最大，逐通道反而比 FP8 准](assets/12-quantization/fig-02.svg)
 
-## 2.3 激活：SmoothQuant 和 FP8 动态量化
+### 2.3 激活：SmoothQuant 和 FP8 动态量化
 
 权重是静态的，可以离线慢慢量；激活每个 batch 都不一样，离群通道也在激活上。想用 INT8 Tensor Core 做 W8A8，激活必须量化。SmoothQuant 的观察是：离群值集中在少数输入通道，而且跨 token 稳定，所以可以给每个输入通道 j 一个平滑因子 s_j，激活除以 s_j，对应的权重列乘 s_j，矩阵乘的结果不变[[6]](https://arxiv.org/abs/2211.10438)。s_j = max|X_j|^α ÷ max|W_j|^(1-α)，α 控制把多少难度从激活挪给权重，论文推荐 0.5 左右，W8A8 下拿到最高 1.56 倍加速和 2 倍显存节省。
 
 FP8 让这件事简单了很多。格点按指数分布，离群通道把 scale 拉大以后，普通通道的相对精度基本不受影响，所以 SGLang 的 FP8 默认是激活按 token 动态量化，不做平滑也够用。DeepSeek-V3 训练时更进一步，激活按 1×128 分组、权重按 128×128 分块各配 scale[[7]](https://arxiv.org/abs/2412.19437)，这个格式现在是 FP8 checkpoint 的事实标准，Qwen3-FP8 也照搬。SGLang 的 Fp8Config 只认两种激活方案，static 和 dynamic[（fp8.py:188）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/quantization/fp8.py#L188)，块量化 checkpoint 一律动态。
 
-## 2.4 GPTQ：用 Hessian 把误差摊给后面的列
+### 2.4 GPTQ：用 Hessian 把误差摊给后面的列
 
 直接舍入（RTN）把每个权重独立地四舍五入，最小化的是权重误差。我们真正关心的是层输出误差 ‖WX − QX‖²，它对权重的二阶导就是 H = 2XXᵀ，由校准激活决定。GPTQ 沿用 OBQ 的思路：一列一列地量化，每量化一列，就用 H⁻¹ 算出这一列的误差该怎么由还没量化的列来补，把补偿量加到后面的列上[[8]](https://arxiv.org/abs/2210.17323)。为了能在大模型上跑，GPTQ 固定了从左到右的顺序、按 128 列一批做惰性更新、用 Cholesky 分解稳定 H⁻¹，175B 的模型大约 4 个 GPU 小时量化到 3 或 4 bit。
 
 desc_act（也叫 act_order）是一个常见选项：不按列号顺序，而是先处理 H 对角线大的列，也就是激活能量大的列，让它们的误差有更多的后续列来摊。精度会再好一截，代价是量化顺序和分组顺序对不上了，推理时 kernel 要按一个 g_idx 表去找每列属于哪组。SGLang 的 Marlin 路径能处理 desc_act，但要额外重排。sym 决定对称还是带零点；Marlin 的 GPTQ 路径只收对称的 4 bit 和 8 bit，这一点 2.8 节会碰到。
 
-## 2.5 AWQ：保护 1% 的显著通道
+### 2.5 AWQ：保护 1% 的显著通道
 
 AWQ 的出发点是一个实验：权重里只有约 1% 的通道是显著的，把它们留在 FP16、其余量化到 INT4，误差就大幅下降；而判断哪些通道显著，看激活幅度比看权重幅度准[[9]](https://arxiv.org/abs/2306.00978)。混合精度对硬件不友好，AWQ 换了一个等价做法：把显著通道的权重乘一个大于 1 的 s，对应的激活除以 s。放大后的权重在组里相对更精细，舍入误差相对变小；激活除以 s 的操作可以折进前一层的 LayerNorm 或线性层，推理时零开销。
 
 s 怎么取？AWQ 用 s_j = mean|X_j|^α，在 0 到 1 之间网格搜索 α，挑校准集上输出误差最小的。α 太小等于没缩放，太大时显著通道被放得太大，同组里其他权重的 scale 跟着变粗，误差又涨回来。AWQ 不需要反向传播，也不需要 Hessian，几十条校准样本就够，对校准集的分布也不太敏感，这是它在社区里流行的主要原因。默认格式是 INT4、group 128、带零点。
 
-## 2.6 MXFP4 和 NVFP4：4 bit 浮点的两种缩放
+### 2.6 MXFP4 和 NVFP4：4 bit 浮点的两种缩放
 
 OCP 的 MX 规范定义了一族块缩放格式：每 32 个元素共享一个 8 bit 的 E8M0 scale，E8M0 只有指数没有尾数，也就是只能是 2 的幂[[3]](https://arxiv.org/abs/2310.10537)。MXFP4 是 E2M1 元素加 E8M0 scale，每参数 4.25 bit。2 的幂 scale 便宜，硬件里乘它等于移位，但粒度粗：块内最大值除以 scale 以后可能只用到格点的一半。
 
@@ -100,7 +100,7 @@ NVFP4 是 Blackwell 的原生格式，做了两处改动：块缩小到 16 个�
 
 NVIDIA 报告 DeepSeek-R1-0528 从 FP8 训练后量化到 NVFP4，关键任务上掉点不超过 1%，AIME 2024 反而高 2%[[4]](https://developer.nvidia.com/blog/introducing-nvfp4-for-efficient-and-accurate-low-precision-inference/)。在我们的合成权重上，NVFP4 的误差是 9.46%，MXFP4 是 12.33%，INT4 g128 带零点是 11.73%。
 
-## 2.7 解析链：--quantization 从命令行到方法的六道关
+### 2.7 解析链：--quantization 从命令行到方法的六道关
 
 ![--quantization 从命令行到 kernel 的六道关](assets/12-quantization/fig-03.svg)
 
@@ -118,7 +118,7 @@ AWQ 的 override 在用户没写参数、或写了 marlin / awq_marlin 时，只
 
 这条链引出 SGLang 量化文档里最该记住的一句：用预量化模型时不要加 --quantization[[10]](https://docs.sglang.io/docs/advanced_features/quantization)。不写参数时第 2 关会自动换成最快的实现；写了 awq 反而锁死在没优化的原生 kernel，写了 gptq 直接撞第 4 关。BF16 模型在线量化是另一回事：fp8 的 get_config_filenames 返回空列表[（fp8.py:342）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/quantization/fp8.py#L342)，get_quant_config 不去找文件，直接构造一个 Fp8Config[（weight_utils.py:269）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/model_loader/weight_utils.py#L269)，加载时把权重量化成 FP8，这时才必须写 --quantization fp8。
 
-## 2.8 Marlin：能吃什么类型，切完对不对得齐
+### 2.8 Marlin：能吃什么类型，切完对不对得齐
 
 Marlin 是 IST Austria 和 Neural Magic 写的混合精度 GEMM：权重以 INT4 存，在寄存器里反量化成 FP16 再喂 Tensor Core，激活不量化（W4A16）。论文报告 batch 16 到 32 之前接近理想的 4 倍加速，64 到 128 逐步回落，在 vLLM 里端到端最高 2.8 倍[[11]](https://arxiv.org/abs/2408.11743)。
 
@@ -132,7 +132,7 @@ group 只收 -1、32、64、128[（:104）](https://github.com/sgl-project/sglan
 
 Qwen 官方给 AWQ / GPTQ 版把 intermediate 补零到 29696 = 1024 × 29，gate / up 补零行、down_proj 补零列，数学上等价，切到 TP8 每份 3712 = 128 × 29[[12]](https://qwen.readthedocs.io/en/latest/quantization/gptq.html)。从原版自己量化 72B 时要么同样补零，要么只能 TP1。FP8 128×128 块量化是同一条规则（validate_fp8_block_shape[，fp8_utils.py:2852](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/quantization/fp8_utils.py#L2852)），[SGL-11｜原理｜并行：TP、DP Attention、EP 怎么组合](./11-parallelism.md) 里 Qwen3-235B-FP8 在 TP8 报 block_n 整除错误就是这个[[13]](https://github.com/QwenLM/Qwen3/discussions/1674)。
 
-## 2.9 FP8 线性层：每代 GPU 一条路
+### 2.9 FP8 线性层：每代 GPU 一条路
 
 Fp8LinearMethod 初始化时先决定三件事[（fp8.py:508）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/quantization/fp8.py#L508)。先看 CUTLASS 的 scaled_mm 能不能用：sm90 以上要 CUDA 12.0，sm89 要 12.4[（fp8_utils.py:397）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/quantization/fp8_utils.py#L397)。再看要不要走 Marlin：SGLANG_FORCE_FP8_MARLIN 为真，或者 can_auto_enable_marlin_fp8 成立（80 ≤ sm （:2794）。
 
@@ -146,7 +146,7 @@ SM120 是个例外，源码注释说那里的 cudnn / nvjet 逐张量 kernel 快
 
 A100 上的 Marlin W8A16 要单独说一句：权重按 1 字节存，显存和带宽省一半，但计算还是 BF16，激活不量化。所以它只在 decode 这种带宽受限的阶段赚；prefill 时多了一步反量化，可能比原生 BF16 还慢。这解释了第 1 章里同一份 FP8 checkpoint 在 A100 上 prefill 变慢的现象。
 
-## 2.10 KV 量化：dtype 和 scale
+### 2.10 KV 量化：dtype 和 scale
 
 --kv-cache-dtype 可选 auto、bf16、fp8_e4m3、fp8_e5m2、mxfp8（只 FA4 后端）、nvfp4、fp4_mx_block16[（model.py:197）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/model.py#L197)。configure_kv_cache_dtype 的规则[（kv_cache_dtype.py:34）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/kv_cache_dtype.py#L34)：auto 时如果 checkpoint 声明了 kv_cache_quant_algo 为 FP8 就用 e4m3，否则跟模型 dtype。
 
@@ -160,7 +160,7 @@ E4M3 需要 scale。BaseKVCacheMethod 在加载时给每个注意力层建 k_sca
 
 AIME25 上 Qwen3-235B 从 .773 掉到 .600，DeepSeek-R1 从 .507 掉到 .400，GPT-OSS-120B 从 .753 掉到 .353，GPQA 从 .508 掉到 .320。FP8 KV 几乎不掉，GPT-OSS 上甚至略高（噪声范围内）。长推理生成几千个 token，每一步都在读被量化过的 KV，误差会累积，短答案的 GSM8K 看不出来。
 
-## 2.11 省下的字节换成什么：容量和 decode 速度
+### 2.11 省下的字节换成什么：容量和 decode 速度
 
 ![量化省下的字节换成了什么：KV 容量、长推理精度、decode 速度](assets/12-quantization/fig-05.svg)
 
@@ -174,7 +174,7 @@ AIME25 上 Qwen3-235B 从 .773 掉到 .600，DeepSeek-R1 从 .507 掉到 .400，
 
 H100 SXM 的带宽是 3.35 TB/s，BF16 稠密算力约 989 TFLOPS[[17]](https://www.nvidia.com/en-us/data-center/h100/)，INT4 拐点约 76。过了拐点 W4A16 的加速比一路降到 1，因为计算还是 BF16。W8A8 FP8 不一样，计算也在 FP8 Tensor Core 上，峰值翻倍，大 batch 也保持 2 倍。端到端还要再打折：权重量化不压 KV，batch 越大 KV 读取占比越高。Llama-3.1-8B 在 A10 上，W4A16 的端到端加速从 batch 1 的 3.1 倍降到 batch 64 的 1.47 倍。
 
-## 2.12 量化格式选型
+### 2.12 量化格式选型
 
 把前面几节压成一张表。前提是已经有对应的 checkpoint；没有的话，FP8 可以在线量化，INT4 和 FP4 要离线量。
 
@@ -189,7 +189,7 @@ H100 SXM 的带宽是 3.35 TB/s，BF16 稠密算力约 989 TFLOPS[[17]](https://
 | 小模型，KV 是瓶颈 | 权重保持 BF16 或 FP8，KV 用 FP8 | 权重量化省得有限，KV 量化直接翻倍 |
 | 长推理（数学、代码、Agent） | KV 最低到 FP8，不上 FP4 | FP4 KV 在 AIME / GPQA 上掉 10 到 40 个点 |
 
-## 2.13 vLLM 的做法
+### 2.13 vLLM 的做法
 
 权重量化这一侧，两边加载的格式基本相同：compressed-tensors、ModelOpt、AWQ、GPTQ、FP8 等主流 checkpoint 都能直接读[[18]](https://docs.vllm.ai/en/latest/features/quantization/)。差别在 KV 量化。vLLM 用 --kv-cache-dtype fp8 开 FP8 KV，没有校准数据时缩放因子默认 1.0；要按注意力头单独缩放，需要 FlashAttention 后端加 llm-compressor 产出的校准结果[[19]](https://docs.vllm.ai/en/latest/features/quantization/quantized_kvcache.html)。kv_cache_dtype_skip_layers 可以让个别层保持高精度。
 
@@ -204,7 +204,7 @@ H100 SXM 的带宽是 3.35 TB/s，BF16 稠密算力约 989 TFLOPS[[17]](https://
 
 ![权重格式通用，KV 精度分化](assets/12-quantization/fig-06.svg)
 
-# 第 3 章 源码走读：从一个 checkpoint 到一次量化 GEMM 的 18 个落脚点
+## 第 3 章 源码走读：从一个 checkpoint 到一次量化 GEMM 的 18 个落脚点
 
 前 10 行是启动时的解析和检查，后 8 行是加载和运行时。路径相对 python/sglang/srt/。
 
@@ -233,11 +233,11 @@ H100 SXM 的带宽是 3.35 TB/s，BF16 稠密算力约 989 TFLOPS[[17]](https://
 
 LinearMethod 的 create_weights 决定权重和 scale 的形状，process_weights_after_loading 把 checkpoint 的布局重排成 kernel 要的布局，apply 才是每次前向调用的 GEMM。Fp8LinearMethod 是最好的范本[（fp8.py:508）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/quantization/fp8.py#L508)，三个方法覆盖了第 2.9 节的全部分支。
 
-# 第 4 章 实验：在 CPU 上量化、解析和算账
+## 第 4 章 实验：在 CPU 上量化、解析和算账
 
 实验都在 CPU 上跑，只用标准库。格点、舍入、GPTQ 和 AWQ 是按论文逐步实现的。解析链、Marlin 检查、FP8 路径和 KV dtype 是按源码逐行移植的，结果应该和真实启动一致。体积和容量按结构累加，和真实文件对过账。误差用的是合成数据，看的是相对大小和趋势，不能直接当成某个模型的掉点。
 
-## 4.1 三种小浮点的格点
+### 4.1 三种小浮点的格点
 
 ```bash
 cd zero-to-sglang/12-quantization
@@ -261,7 +261,7 @@ python3 quant_sim.py --scenario formats
 
 fp_grid 按指数位、尾数位、偏置枚举出全部有限值，E4M3 去掉了 S.1111.111 这个 NaN 编码，所以最大值是 448 而不是 480。E5M2 少一位尾数，[1, 2) 里只有 4 个值，平均误差正好翻倍。E2M1 的平均误差 10% 意味着它单独存权重会丢掉三位有效数字，必须配块缩放。舍入用的是就近舍入、平局取偶，和 torch 的 to(float8_e4m3fn) 一致，超过最大值饱和到最大值。
 
-## 4.2 十种权重格式的误差
+### 4.2 十种权重格式的误差
 
 ```bash
 python3 quant_sim.py
@@ -286,7 +286,7 @@ python3 quant_sim.py
 
 UE8M0 把 scale 向上取到 2 的幂，多付 0.04 个百分点。INT8 逐张量的误差是逐通道的 4 倍，离群值把 scale 拉大了。4 bit 档按缩放块大小排队：零点比对称多用了一个格点，误差低四个点；NVFP4 块 16、scale 带尾数，是四种里最准的。这些是权重本身的误差，GPTQ 和 AWQ 的价值在输出误差上，下面两节看。
 
-## 4.3 激活量化和 SmoothQuant
+### 4.3 激活量化和 SmoothQuant
 
 ```bash
 python3 quant_sim.py --scenario activation
@@ -308,7 +308,7 @@ python3 quant_sim.py --scenario activation
 
 INT8 逐张量是 8.62%，离群通道比普通通道大 36 倍，普通通道只剩两三个有效 bit。SmoothQuant α=0.5 把它压到 1.78%，比逐 token 的 INT8 还好，因为它从源头上把离群值摊平了，而逐 token 对每个 token 内部的离群通道无能为力。FP8 三种做法的差距只有半个点，逐 token 动态量化不做平滑就够用，这是 SGLang 把它定为默认的原因。DeepSeek 的 1×128 分组再好一点。W8A16 不量化激活，误差最低，但它的计算是 BF16。
 
-## 4.4 AWQ 的 α 搜索
+### 4.4 AWQ 的 α 搜索
 
 ```bash
 python3 quant_sim.py --scenario awq
@@ -331,7 +331,7 @@ INT4 g128（零点）权重 128×512，校准激活 64 个 token，显著通道 
 
 两个对照组复现了 AWQ 论文的论证顺序。保留 1% 显著通道在 FP16，误差从 9.39% 降到 3.61%，说明这 1% 确实关键。缩放的做法拿到了一大半收益（5.18%），而且不需要混合精度。误差随 α 是一条 U 形曲线，最低点在 0.4；α=1.0 时比不缩放还差，显著通道被放得太大，把同组其他权重的 scale 撑粗了。真实工具（AutoAWQ、llm-compressor）每层单独搜 α，还会搜一个裁剪比例。
 
-## 4.5 GPTQ 和 desc_act
+### 4.5 GPTQ 和 desc_act
 
 ```bash
 python3 quant_sim.py --scenario gptq
@@ -348,7 +348,7 @@ python3 quant_sim.py --scenario gptq
 
 gptq 函数是论文算法 1 的直译：H 加 1% 的对角阻尼，求逆后做上三角 Cholesky，逐列量化，误差乘 H⁻¹ 的对应行加到后面的列上。4 bit 整行时 GPTQ 把输出误差从 12.14% 降到 8.99%，desc_act 再降到 7.29%；3 bit 时收益更大。分组和 desc_act 的效果能叠加。注意 3 bit 的结果再好也上不了 SGLang 的 CUDA 路径，4.7 节会看到 Marlin 不收 3 bit。
 
-## 4.6 解析链：22 个组合
+### 4.6 解析链：22 个组合
 
 ```bash
 python3 resolve_sim.py
@@ -388,7 +388,7 @@ python3 resolve_sim.py
 
 GPTQ 非对称在 CUDA 上没有退路：override 不改名，quant_method 停在 gptq，注册表里找不到，报 Unknown。要么重新量化成 4 或 8 bit 对称、group 128，要么换 AWQ；MoE 模型还可以显式写 --quantization moe_wna16。MI300X 上 gptq 能被 override 成 gptq_marlin，却撞上 ROCm 支持表。
 
-## 4.7 Marlin 的类型和形状
+### 4.7 Marlin 的类型和形状
 
 ```bash
 python3 resolve_sim.py --scenario marlin
@@ -420,7 +420,7 @@ MLP 按 TP 切完以后的形状检查（group 128 的 Marlin / 128x128 的 FP8 
 
 uint4b8 是带 8 偏置的 4 bit（GPTQ 对称格式存成 0 到 15，减 8 得到有符号数），uint8b128 同理。TP8 时报的是 gate_up_proj：它把 gate 和 up 合成一个矩阵按列切，每卡输出 2 × 3696 = 7392，不是 64 的倍数。Llama-3.1-70B 的 intermediate 是 28672 = 128 × 224，Qwen3-32B 是 25600 = 128 × 200，都能一路切到 TP8。现在拿到一个新模型，先用 intermediate_size ÷ tp ÷ 128 算一下是不是整数。
 
-## 4.8 FP8 在各代 GPU 上的路径
+### 4.8 FP8 在各代 GPU 上的路径
 
 ```bash
 python3 resolve_sim.py --scenario fp8path
@@ -450,7 +450,7 @@ BF16 模型 + --quantization fp8（在线量化）
 
 L40S 是 sm89，有 FP8 Tensor Core，但块量化 GEMM 不在 DeepGEMM 的支持范围里，落到 Triton。H100 没装 DeepGEMM（或 CUDA 低于 12.9）时也会落到 Triton，性能差距明显，启动日志里要确认。我们在 Hopper 上对比 Marlin W8A16 时，设的是 SGLANG_FORCE_FP8_MARLIN=1。
 
-## 4.9 KV dtype 和 scale 默认值
+### 4.9 KV dtype 和 scale 默认值
 
 ```bash
 python3 resolve_sim.py --scenario kv
@@ -474,7 +474,7 @@ k_scale / v_scale 兜底（-1 表示 checkpoint 里没有）
 
 两个容易忽略的点。auto 可能解析成 FP8 而非 BF16：checkpoint 的量化配置里写了 kv_cache_quant_algo 为 FP8 时，不加参数也会用 FP8 KV。MI300X 上写 fp8_e5m2 拿到的其实是 e4m3fnuz，两种写法没区别。
 
-## 4.10 FP8 和 FP4 KV 对注意力输出的影响
+### 4.10 FP8 和 FP4 KV 对注意力输出的影响
 
 ```bash
 python3 quant_sim.py --scenario kv
@@ -490,7 +490,7 @@ python3 quant_sim.py --scenario kv
 
 K 的离群通道在 8 左右时，scale=1 的 E4M3 和校准过的差一个点，E5M2 误差翻倍，FP4 是 E4M3 的 3 倍多。离群幅度到 600 超过 448，scale=1 的 E4M3 直接饱和，误差跳到 88%；校准以后 46%，和 E5M2、FP4 在同一档。合成数据的绝对值不能直接对应到模型掉点，趋势是可靠的：没有 scale 时 E4M3 的风险集中在 K 有大离群值的模型上，上线前用 4.14 节的方法看一眼 K 的幅度分布。
 
-## 4.11 位宽和 checkpoint 体积对账
+### 4.11 位宽和 checkpoint 体积对账
 
 ```bash
 python3 mem_sim.py
@@ -520,7 +520,7 @@ python3 mem_sim.py
 
 口径只有三条：Linear 按格式位宽算，scale 和零点摊进位宽，embedding 和 lm_head 留 BF16。四个真实 checkpoint 都对得上，说明这三条就是全部。拿到一个没见过的量化 checkpoint，先用这个公式估体积，和 Hugging Face 的文件大小比；差得多，通常是有层没量化（比如 MoE 的 gate、MLA 的某些投影被列进 ignored_layers），或者 embedding 也量化了。
 
-## 4.12 权重格式 × KV 格式的 KV 池
+### 4.12 权重格式 × KV 格式的 KV 池
 
 ```bash
 python3 mem_sim.py --scenario kv
@@ -548,7 +548,7 @@ Qwen3-8B 在 1 张 H100 SXM 上，KV 池 token 数
 
 KV 池的推法复用了 [SGL-07｜原理｜内存池与页表：req_to_token、token_to_kv 与 page size](./07-memory-pool.md) 的账本（显存乘 mem_fraction_static 减权重）。70B 单卡只有 INT4 放得下；两卡时 FP8 权重才能起。Qwen3-8B 从 BF16 换 AWQ 权重，KV 只多 19%；把 KV 换成 FP8，直接翻倍。小模型先动 KV，大模型先动权重。
 
-## 4.13 decode 加速比随 batch 衰减
+### 4.13 decode 加速比随 batch 衰减
 
 ```bash
 python3 mem_sim.py --scenario decode
@@ -581,7 +581,7 @@ Llama-3.1-8B 在 A10 上 decode 一步（上下文 2048，KV BF16）
 
 ![W4A16 只在小 batch 的 decode 上快，拐点之后掉回 1 倍](assets/12-quantization/fig-07.svg)
 
-## 4.14 在真机上校准
+### 4.14 在真机上校准
 
 模拟给的是规则和量级，上线前要在自己的卡上量三样东西：解析结果、显存、精度和速度。
 
@@ -614,9 +614,9 @@ python3 -m sglang.launch_server --model-path X --kv-cache-dtype fp8_e4m3 \
 
 第 4 步用 one_batch 不起服务，直接测静态 batch 的 prefill 和 decode 延迟，profile 方法见 Benchmark and Profiling[[23]](https://docs.sglang.io/docs/developer_guide/benchmark_and_profiling)。我们把两个模型的 decode 延迟一除，画出加速比随 batch 的曲线，和 4.13 节的理想值比，差得太多就去 nsys 里看实际调用的是哪个 kernel。
 
-# 第 5 章：调过的参数和踩过的坑
+## 第 5 章：调过的参数和踩过的坑
 
-## 5.1 动过的参数
+### 5.1 动过的参数
 
 | 参数 | 默认 | 管什么 | 什么时候动它 |
 |-|-|-|-|
@@ -633,7 +633,7 @@ python3 -m sglang.launch_server --model-path X --kv-cache-dtype fp8_e4m3 \
 
 参数的完整说明见 Server Arguments[[24]](https://docs.sglang.io/docs/advanced_features/server_arguments)，各方法的支持矩阵和推荐用法见 Quantization 文档[[10]](https://docs.sglang.io/docs/advanced_features/quantization)。调参顺序上，量化是最先定的东西，它决定了 KV 池多大，后面的并发、chunk、CUDA Graph 大小都建立在这个数上，整体顺序见 Hyperparameter Tuning[[25]](https://docs.sglang.io/docs/advanced_features/hyperparameter_tuning)。
 
-## 5.2 踩过的坑
+### 5.2 踩过的坑
 
 > 💡 **踩过的坑**：我们给预量化模型也写了 --quantization。写了 awq 锁死在原生 kernel，写了 gptq 在 CUDA 上直接 Unknown。后来删掉这个参数，让 override 去选，启动日志里看到了 convertible to xxx_marlin。
 
@@ -651,7 +651,7 @@ python3 -m sglang.launch_server --model-path X --kv-cache-dtype fp8_e4m3 \
 
 > 💡 **踩过的坑**：Qwen 官方 GPTQ-Int4 输出异常，我们第一反应是怀疑 SGLang。Qwen 文档自己列了已知问题：72B-GPTQ-Int4 可能停不下来，32B-GPTQ-Int4 多卡可能输出一串感叹号。现在先换 AWQ 版或 FP8 版对比，再去查 kernel。
 
-## 5.3 我们的看法
+### 5.3 我们的看法
 
 SGLang 的量化子系统在设计上做对了一件事：把是否量化交给 checkpoint 声明，把用哪个 kernel 交给 override 和平台检测。用户不写参数时拿到的几乎总是最快的路径。问题在于这条链很长、分支很多，出错时报的是最后一关的错误，比如 Unknown quantization method: gptq，看不出前面几关为什么没走通。我们的习惯是把 resolve_sim.py 当成一张查表，拿到新 checkpoint 先在 CPU 上跑一遍，再去机器上启动，日志里的那几行关键字和模拟结果对上了才算数。量化真正难的是让格式、kernel、硬件三者对齐，格式本身反而简单。
 
@@ -661,7 +661,7 @@ SGLang 的量化子系统在设计上做对了一件事：把是否量化交给 
 
 KV 量化是我们认为最被低估、也最容易被滥用的一项。它对小模型的容量提升比权重量化大得多，FP8 KV 的代价也很小；但它的精度损失只在长生成任务上显形，而长生成恰好是推理模型的主战场。我们的做法是：FP8 KV 带 scale 作为默认，FP4 KV 只在评测了目标任务、而且 KV 容量确实是瓶颈时才开。量化做完，我们至少准备一个短任务、一个长任务、一组速度曲线，三样都对得上才上线。
 
-# 第 6 章：上线核对和下一步
+## 第 6 章：上线核对和下一步
 
 > 📌 **上线前逐条核对**
 > - 预量化 checkpoint 没写 --quantization；启动日志里看到了预期的 convertible to 或 Detected fp8，没有 not fully optimized 警告
@@ -679,7 +679,7 @@ KV 量化是我们认为最被低估、也最容易被滥用的一项。它对�
 
 **延伸阅读**：Maarten Grootendorst 的 [A Visual Guide to Quantization](https://newsletter.maartengrootendorst.com/p/a-visual-guide-to-quantization)（2024 年 7 月）用示意图讲对称和非对称量化、离群值裁剪、GPTQ、GGUF 的分块量化和 BitNet，适合在读本篇的账本之前先建立直觉。它不讲推理引擎里的 kernel 选择和 KV cache 量化，这两块以本篇为准。
 
-# 参考文献
+## 参考文献
 
 按正文首次引用顺序编号，资料截至 2026 年 10 月底。源码以 sgl-project/sglang 主干提交 8fabf5e（2026 年 10 月 28 日）和 v0.5.22 发行版为准。
 

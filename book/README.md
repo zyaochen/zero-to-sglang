@@ -1,4 +1,4 @@
-# Zero To SGLang
+# SGL-00｜索引｜从 0 开始 SGLang：路线、章节与练习
 
 > 本目录是「从 0 开始 SGLang」系列文档的 Markdown 版，共 26 章（01–25 章由飞书原文转换，第 26 章起在 GitHub 增量更新），画板导出为图片放在 `assets/`。配套代码在仓库根目录，每章一个目录。
 
@@ -8,7 +8,7 @@
 >
 > **代码**：[zero-to-sglang](../README.md)，每章一个目录。CPU 模拟器和 GPU 脚本分开放，没有 GPU 也能做完大部分内核章节的练习。
 
-# 导读：结论先行
+## 导读：结论先行
 
 1. **SGLang 的性能主要来自调度和缓存，kernel 排第二**。RadixAttention 让共享前缀的请求复用 KV，零开销调度把 CPU 准备工作藏到 GPU 计算后面，cache-aware 路由把命中率扩展到多实例。论文在多类 LLM 程序上测到最高 6.4 倍吞吐[[1]](https://arxiv.org/abs/2312.07104)，v0.4 的零开销调度器再带来 1.1 倍吞吐，cache-aware 负载均衡最高 1.9 倍吞吐、命中率提高 3.8 倍[[2]](https://www.lmsys.org/blog/2024-12-04-sglang-v0-4/)。
 2. **先算账，后读源码**。算不出一张卡能放多少 token 的 KV、decode 为什么受显存带宽限制，读调度器时只能看到一堆 if。所以推理账本排在源码章节之前，Roofline 是全系列的公共语言[[3]](https://arxiv.org/abs/2402.16363)[[4]](https://arxiv.org/abs/2404.14294)。
@@ -21,9 +21,9 @@
 
 **📎 与系列其他文档的分工**：本系列自成一体。原理只讲到能读懂实现为止，篇幅留给源码、参数和运维。每篇第 2 章末尾有一节「vLLM 怎么做」，把同一个问题在另一个主流引擎里的解法摆在旁边：两边选择相同，说明是问题本身决定的；选择不同，就能看清代价各自落在哪里。
 
-# 第 1 章：先进之处与系列组织
+## 第 1 章：先进之处与系列组织
 
-## 1.1 先进在哪
+### 1.1 先进在哪
 
 SGLang 的论文把它定义成一门前端语言加一个运行时。前端提供生成和并行控制的原语，运行时用 RadixAttention 复用 KV cache，用压缩有限状态机加速结构化输出[[1]](https://arxiv.org/abs/2312.07104)。出发点是把一个 LLM 程序当整体来跑：多次调用共享的前缀、固定格式的输出、并行的分支，都是运行时能利用的结构。下表列出它在这条思路上走出的几步，倍数都是 SGLang 团队在特定模型和负载上测的。
 
@@ -45,7 +45,7 @@ SGLang 的论文把它定义成一门前端语言加一个运行时。前端提�
 
 短板也要说清。上面的倍数大多来自 SGLang 团队自己的博客，换了模型、负载和硬件就得重测，3.3 节的踩坑说的就是这件事。主干每月合进两千多个提交，文件经常搬家改名，旧教程的行号很快失效（见 1.5 节）。生态里也有它没覆盖到的地方，例如 verl 在 AMD ROCm 上验证过的推理引擎是 vLLM，SGLang 支持仍在推进[[20]](https://github.com/verl-project/verl)。选型时按自己的模型和负载压测，不按名气。
 
-## 1.2 四级路线
+### 1.2 四级路线
 
 二十三章分成四级，每一级有明确的出口能力，前一级的练习是后一级的输入。章节顺序参考了 Datawhale 与 SGLang 团队合编的 zero-to-sglang 课程（概念、手写 mini 引擎、真实引擎前沿、部署与贡献四段）[[21]](https://github.com/datawhalechina/zero-to-sglang)，本系列把手写引擎换成对照 mini-sglang 和主干源码的模拟器练习，并补上调参、观测、集群和 RL 四章生产内容。
 
@@ -54,7 +54,7 @@ SGLang 的论文把它定义成一门前端语言加一个运行时。前端提�
 - **L3 规模化（三到四周，11 至 16）**：多卡并行、量化、投机解码、分层缓存、PD 分离、结构化输出与 LoRA。每章回答同一个问题：这项技术在什么负载下值得开，代价落在哪里。
 - **L4 生产与贡献（持续，17 至 26）**：参数调优手册、可观测与 profiling、集群路由与 RL rollout、42 天主干前沿复盘、DeepSeek 开源对 SGLang 的影响，DeepSeek-V4.1-Flash 从消费级显卡到 H20 的部署实战，Qwen3-32B 从单卡到两卡的部署和迁到 Qwen3.8-27B 的配比，Qwen3.8-27B 混合 GDN 视觉模型按状态槽和 KV 两本账部署，embedding 与 rerank 这类只有 prefill 的服务怎么配，以及 Qwen4-35B-A3B 的 NVFP4、PLE 放置与 DFlash2 投机部署。这一级没有终点，章节会随上游版本更新。
 
-## 1.3 章节落在架构上的位置
+### 1.3 章节落在架构上的位置
 
 SGLang Runtime（SRT）把一次推理拆到三个进程里：HTTP 服务与 TokenizerManager 负责接入和分词，Scheduler 负责组 batch、管 KV 和驱动模型前向，DetokenizerManager 把 token 流转回文本。进程之间用 ZMQ 传消息，消息结构定义在 [io_struct.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/io_struct.py)[[1]](https://arxiv.org/abs/2312.07104)[[16]](https://github.com/sgl-project/sglang)。这样拆的好处是分词和反分词的 CPU 开销不挡在 GPU 前面，代价是一条请求要跨三次进程边界，这正是 SGL-04 要讲清的部分。
 
@@ -62,7 +62,7 @@ SGLang Runtime（SRT）把一次推理拆到三个进程里：HTTP 服务与 Tok
 
 图里每个方框后面括号中的数字是对应章节。Scheduler 进程是全系列的重心，05 至 10 章都在拆它：调度循环、调度策略、前缀缓存、内存池和模型执行器。进程之外的部分属于规模化与生产，路由、PD 分离、分层缓存后端都在 L3 和 L4 展开。
 
-## 1.4 每章的固定结构
+### 1.4 每章的固定结构
 
 每章按同一套骨架写，方便横向对照和日后增补：
 
@@ -74,7 +74,7 @@ SGLang Runtime（SRT）把一次推理拆到三个进程里：HTTP 服务与 Tok
 6. **调参与误区**：相关启动参数、默认值、什么时候改，以及常见的错误理解。
 7. **上线前核对清单**：能直接抄进部署 checklist 的条目。
 
-## 1.5 版本基线
+### 1.5 版本基线
 
 01–25 章源码以 sgl-project/sglang 主干提交 `8fabf5e`（2026 年 10 月 28 日）为准，发行版对照 `v0.5.22`（2026 年 10 月 19 日）[[22]](https://github.com/sgl-project/sglang/releases/tag/v0.5.22)；第 26 章及后续章节升级到主干提交 `13e05b5`（2026 年 12 月 11 日，发行版 `v1.0.0`，Qwen4-35B-A3B 建议使用 `lmsysorg/sglang:qwen4` 镜像），历史章节源码链接仍锁定原基线不重钉行号。几个和旧教程不一致的地方，我们是踩过才知道的：
 
@@ -85,11 +85,11 @@ SGLang Runtime（SRT）把一次推理拆到三个进程里：HTTP 服务与 Tok
 
 > 💡 **踩过的坑**：我们曾拿着一年前的博客或教程对照主干读源码。SGLang 每周合入大量改动，文件会拆分和改名，例如 CUDA Graph runner 已拆进 model_executor/runner/，内存分配器拆进 mem_cache/allocator/。现在读源码时以类名和函数名为锚点，用 grep 定位，不按旧文章里的行号找。
 
-# 第 2 章：二十六章清单
+## 第 2 章：二十六章清单
 
 下面四张表是系列的完整目录。源码列只写文件名，链接固定到提交 8fabf5e 的完整路径；练习列是配套仓库里的目录名，随章节发布逐个填满。
 
-## 2.1 L1 跑起来
+### 2.1 L1 跑起来
 
 | 章节 | 回答的问题 | 主要源码 | 论文与实践依据 | 练习 |
 |---|---|---|---|---|
@@ -97,7 +97,7 @@ SGLang Runtime（SRT）把一次推理拆到三个进程里：HTTP 服务与 Tok
 | [SGL-02｜上手｜推理账本：显存、KV 与 Roofline](./02-ledger.md) | 权重、KV、激活各占多少显存，prefill 和 decode 分别受什么限制，一张卡最多能并发多少请求 | [pool_configurator.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/model_executor/pool_configurator.py)，[memory_pool.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/memory_pool.py) | [[3]](https://arxiv.org/abs/2402.16363)[[17]](https://arxiv.org/abs/2309.06180)[[27]](https://arxiv.org/abs/2305.13245)[[28]](https://arxiv.org/abs/2405.04434) | [02-ledger](../02-ledger) |
 | [SGL-03｜上手｜指标与压测：TTFT、TPOT、ITL 与 goodput](./03-bench.md) | TTFT、TPOT、ITL、goodput 怎么定义和测量；怎么设计负载、读百分位，写出可复现的报告 | [benchmark/serving.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/benchmark/serving.py)，[metrics_reporter.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler_components/metrics_reporter.py) | [[10]](https://docs.sglang.io/docs/developer_guide/bench_serving)[[6]](https://arxiv.org/abs/2401.09670) | [03-bench](../03-bench) |
 
-## 2.2 L2 读懂内核
+### 2.2 L2 读懂内核
 
 | 章节 | 回答的问题 | 主要源码 | 论文与实践依据 | 练习 |
 |---|---|---|---|---|
@@ -109,7 +109,7 @@ SGLang Runtime（SRT）把一次推理拆到三个进程里：HTTP 服务与 Tok
 | [SGL-09｜原理｜Overlap 调度与 CUDA Graph：把 CPU 开销藏到 GPU 后面](./09-overlap-cudagraph.md) | CPU 调度开销有多大，overlap 调度怎么把下一批的准备藏到当前批的前向后面，CUDA Graph 捕获哪些 batch size | [overlap_utils.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/overlap_utils.py)，[decode_cuda_graph_runner.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py) | [[2]](https://www.lmsys.org/blog/2024-12-04-sglang-v0-4/)[[37]](https://arxiv.org/abs/2408.12757) | [09-overlap-cudagraph](../09-overlap-cudagraph) |
 | [SGL-10｜原理｜注意力后端：FlashInfer、FA3、Triton、TRTLLM 怎么选、怎么接进 CUDA Graph](./10-attention-backend.md) | FlashInfer、FA3、Triton、TRTLLM、FlashMLA 各自适合什么硬件和模型，后端接口长什么样，怎么选 | [flashinfer_backend.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/attention/flashinfer_backend.py)，[flashattention_backend.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/attention/flashattention_backend.py) | [[38]](https://arxiv.org/abs/2307.08691)[[39]](https://arxiv.org/abs/2407.08608)[[40]](https://arxiv.org/abs/2501.01005)[[41]](https://github.com/deepseek-ai/FlashMLA)[[42]](https://docs.sglang.io/docs/advanced_features/attention_backend) | [10-attention-backend](../10-attention-backend) |
 
-## 2.3 L3 规模化
+### 2.3 L3 规模化
 
 | 章节 | 回答的问题 | 主要源码 | 论文与实践依据 | 练习 |
 |---|---|---|---|---|
@@ -120,7 +120,7 @@ SGLang Runtime（SRT）把一次推理拆到三个进程里：HTTP 服务与 Tok
 | [SGL-15｜原理｜PD 分离：prefill 和 decode 拆到两组卡上](./15-pd-disagg.md) | prefill 和 decode 为什么要拆开，KV 怎么跨机传，P、D 比例怎么定 | [prefill.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/disaggregation/prefill.py)，[decode.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/disaggregation/decode.py)，[conn.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/disaggregation/mooncake/conn.py) | [[6]](https://arxiv.org/abs/2401.09670)[[62]](https://arxiv.org/abs/2311.18677)[[60]](https://arxiv.org/abs/2407.00079)[[63]](https://docs.sglang.io/docs/advanced_features/pd_disaggregation)[[64]](https://github.com/ai-dynamo/nixl) | [15-pd-disagg](../15-pd-disagg) |
 | [SGL-16｜原理｜结构化输出与多 LoRA：约束解码和 adapter 批处理的代价](./16-structured-lora.md) | 语法约束怎么变成 token mask 而不拖慢 decode；多 LoRA 怎么共享一个底座批量服务 | [xgrammar_backend.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/constrained/xgrammar_backend.py)，[lora_manager.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/lora/lora_manager.py) | [[65]](https://arxiv.org/abs/2411.15100)[[66]](https://arxiv.org/abs/2307.09702)[[13]](https://www.lmsys.org/blog/2024-02-05-compressed-fsm/)[[67]](https://arxiv.org/abs/2311.03285)[[68]](https://arxiv.org/abs/2310.18547) | [16-structured-lora](../16-structured-lora) |
 
-## 2.4 L4 生产与贡献
+### 2.4 L4 生产与贡献
 
 | 章节 | 回答的问题 | 主要源码 | 论文与实践依据 | 练习 |
 |---|---|---|---|---|
@@ -137,36 +137,36 @@ SGLang Runtime（SRT）把一次推理拆到三个进程里：HTTP 服务与 Tok
 
 > 🔑 **学到的**：四级共二十六章。L1 三章交付“能跑、能算、能测”，L2 七章交付“能读懂和修改 Scheduler 进程”，L3 六章交付“能为一个模型设计多卡部署方案”，L4 十章交付“能对线上问题做根因，能独立读懂和验证主干的新改动，能判断上游模型方的开源会把引擎推向哪里，并能把超大 MoE、稠密模型、混合架构模型和新一代 Qwen4 落到手头的硬件上”。
 
-# 第 3 章：三条读法
+## 第 3 章：三条读法
 
 同一套章节，不同岗位关心的深度不同。下图给出三条主线，主线以外的章节按需查阅。
 
 ![三类读者的读法](assets/00-index/fig-03.svg)
 
-## 3.1 部署与运维
+### 3.1 部署与运维
 
 目标是把模型稳定跑在 SLO 之内。主线是 01、02、03 打底，直接跳到 17 调参和 18 观测，再按需补 15 PD 分离、19 集群路由和 22 至 24 三篇部署实战；要上检索服务的再读 25。内核章节里 05 调度器和 07 内存池至少读概念部分，因为大多数调参动作改的就是这两处的行为。
 
-## 3.2 引擎开发
+### 3.2 引擎开发
 
 目标是能改调度、缓存和 kernel 接入。主线是 01、02 之后把 04 到 10 全部读完，最后用 20 的前沿复盘检验自己能不能读懂新 PR。这条线最长，也最依赖配套模拟器：先用 CPU 上的小实现把数据结构跑通，再去主干对照，比直接读 6494 行的 scheduler.py 快得多。
 
-## 3.3 规模化与研究
+### 3.3 规模化与研究
 
 目标是为一个大模型设计部署方案，或者评估一项新技术值不值得做。主线是 02 账本、05 调度和 08 前缀缓存打底，然后读完 L3 的 11 到 15，然后用 21 看一家模型方的开源怎样把这些技术串成一套部署，最后用 22 到 24 把一个 510 GB 的 MoE、一个 32B 的稠密模型和一个混合 GDN 视觉模型落到手头的卡上。读每一章时带着同一张表：技术名、前提条件、收益口径、额外成本、和其他技术是否冲突。
 
 > 💡 **踩过的坑**：我们研究岗跳过 L1 直接读 PD 分离和大规模 EP。没有亲手压测过单机，就无法判断博客里的数字在自己的负载下能不能复现。大规模 EP 博客的每节点 52.3k 输入 token/s 是 12 个节点、2000 token 输入、特定 batch 下测得的，换了负载就得重测。
 
-# 第 4 章：起步前的准备
+## 第 4 章：起步前的准备
 
-## 4.1 前置知识
+### 4.1 前置知识
 
 - **Python 与 PyTorch**：能读懂 nn.Module、张量形状变换和 torch.distributed 的基本调用。
 - **Transformer 推理**：知道自回归生成、KV cache、prefill 和 decode 的区别。不熟的先读 [SGL-02｜上手｜推理账本：显存、KV 与 Roofline](./02-ledger.md) 第 2 章，那里从一次前向的读写量讲起。
 - **GPU 基础**：知道 HBM 带宽、SM、kernel launch 开销是什么。[SGL-02｜上手｜推理账本：显存、KV 与 Roofline](./02-ledger.md) 的 Roofline 一节和 [SGL-09｜原理｜Overlap 调度与 CUDA Graph：把 CPU 开销藏到 GPU 后面](./09-overlap-cudagraph.md) 的 CPU 开销一节会把用到的部分补齐。
 - **注意力变体**：MHA、GQA、MLA 的 KV 形状差异直接决定显存账[[84]](https://arxiv.org/abs/1911.02150)[[27]](https://arxiv.org/abs/2305.13245)[[28]](https://arxiv.org/abs/2405.04434)，[SGL-02｜上手｜推理账本：显存、KV 与 Roofline](./02-ledger.md) 会把它们换算成每 token 字节数。
 
-## 4.2 硬件
+### 4.2 硬件
 
 | 阶段 | 最低配置 | 说明 |
 |-|-|-|
@@ -177,7 +177,7 @@ SGLang Runtime（SRT）把一次推理拆到三个进程里：HTTP 服务与 Tok
 
 SGLang 支持 NVIDIA、AMD、TPU、Intel、Apple、昇腾和摩尔线程等平台[[25]](https://docs.sglang.io/)，本系列以 NVIDIA 为主线，其他平台的差异集中写在 10 章和 12 章。
 
-## 4.3 安装
+### 4.3 安装
 
 官方推荐两种方式：Docker 镜像，或者用 uv 装 wheel。两种都要求 CUDA 13 兼容的驱动[[23]](https://docs.sglang.io/docs/get-started/install)。
 
@@ -196,7 +196,7 @@ sglang serve Qwen/Qwen3-8B --host 0.0.0.0 --port 30000
 curl -s http://127.0.0.1:30000/v1/models
 ```
 
-## 4.4 配套仓库
+### 4.4 配套仓库
 
 配套代码在 [zero-to-sglang](../README.md)。目录按章编号，每个目录自带 README，写明运行方式、依赖和期望输出。
 
@@ -214,9 +214,9 @@ zero-to-sglang/
 
 约定：文件名以 sim\_ 开头的是 CPU 模拟器，以 gpu\_ 开头的需要 GPU，以 .sh 结尾的是启动或压测脚本。所有脚本在文件头注明对应的 SGLang 版本。
 
-# 第 5 章：学习节奏、验收和下一步
+## 第 5 章：学习节奏、验收和下一步
 
-## 5.1 节奏
+### 5.1 节奏
 
 按每周 8 到 10 小时估算，完整走一遍约十周。L2 和 L3 可以交叉着读，例如读完 08 RadixAttention 后插入 14 HiCache，两章讲的是同一棵树的上下两层。
 
@@ -232,7 +232,7 @@ zero-to-sglang/
 | 第 8 周 | 16、17 | 结构化输出开销实测、一份调参记录 |
 | 第 9 至 10 周 | 18 至 25 | 一份 profile 分析、一个路由模拟、一份新 PR 的复现报告、一份 V4.1-Flash、Qwen3-32B 或 Qwen3.8-27B 的部署压测记录，或一份 embedding / rerank 服务的压测记录 |
 
-## 5.2 每级验收
+### 5.2 每级验收
 
 | 级别 | 验收题 | 交付物 |
 |-|-|-|
@@ -245,7 +245,7 @@ zero-to-sglang/
 
 下一步：从 SGL-01 开始。每章发布后会在本页第 2 章的表格里换成文档链接。
 
-# 参考文献
+## 参考文献
 
 按正文首次引用顺序编号，资料截至 2026 年 10 月底。源码以 sgl-project/sglang 主干提交 8fabf5e（2026 年 10 月 28 日）和 v0.5.22 发行版为准。
 
@@ -423,7 +423,7 @@ zero-to-sglang/
 
 ---
 
-## 章节列表
+### 章节列表
 
 - [SGL-01｜上手｜第一个服务：安装、启动、发请求和读懂启动日志](./01-first-server.md)
 - [SGL-02｜上手｜推理账本：显存、KV 与 Roofline](./02-ledger.md)
