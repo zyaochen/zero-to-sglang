@@ -55,7 +55,7 @@
 | TBO 怎么切、什么时候赚 | 2.11、4.10、4.11 |
 | 单机、多机、PD 分离各用什么组合 | 2.12、2.13 |
 
-# 第 2 章 原理：三把刀各切什么，账怎么算
+# 第 2 章 原理：三种并行的切分方式与显存通信账
 
 ## 2.1 并行维度：一切从 tp 推出来
 
@@ -106,7 +106,7 @@ KV 是这一节的重点。GQA 模型切 TP 时 KV 头跟着切，每卡头数 =
 
 MLA 不一样：DeepSeek-V2 把 K 和 V 压成一个 512 维的 latent 加 64 维的 RoPE key，所有头共享这一份[[5]](https://arxiv.org/abs/2405.04434)。它没有「头」可以切，TP8 时 8 张卡各存一份完整的 latent。每 token 每层 576 × 2 字节，61 层是 68.6 KB，在 TP8 下整组实际花了 8 × 68.6 KB 存一个 token。
 
-DP Attention 的出发点就在这里。每张卡跑完整的注意力、只管分给自己的请求，KV 不复制，代价是注意力权重复制 attn_dp 份。DeepSeek-V3 的 MLA 权重一层约 187M 参数，FP8 下 61 层共 11.4 GB，复制 8 份每卡多 9 GB。H200 上换来的是整组 KV 从 500k token 涨到 256 万。这笔账在 MLA 模型上几乎总是划算的；在 GQA 模型上就不一定，Llama-3.1-70B 在 TP8 下 KV 本来就不复制，开 attn_dp2 只会让每卡权重变大、容量变小（见 4.1）。
+DP Attention 的出发点就在这里。每张卡跑完整的注意力、只管分给自己的请求，KV 不复制，代价是注意力权重复制 attn_dp 份。DeepSeek-V3 的 MLA 权重一层约 187M 参数，FP8 下 61 层共 11.4 GB，复制 8 份每卡多 9 GB。H200 上换来的是整组 KV 从 500k token 涨到 256 万。这笔账在 MLA 模型上几乎总是划算的；在 GQA 模型上则取决于 KV 头数，Llama-3.1-70B 在 TP8 下 KV 本来就不复制，开 attn_dp2 只会让每卡权重变大、容量变小（见 4.1）。
 
 SGLang Cookbook 的 DeepSeek-V3 页面把 --tp 8 --attn-dp-size 8 列为高吞吐配置[[6]](https://docs.sglang.io/cookbook/intro)，同时说明它不适合低延迟场景：DP Attention 下单条请求只用一张卡的注意力算力，并发低时每张卡都吃不饱。
 
@@ -206,7 +206,7 @@ sglang 的对策是 --enable-eplb[（exec\_.py:925）](https://github.com/sgl-pr
 
 默认值由 handle_eplb_and_dispatch 决定[（parallel_hook.py:748）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/parallel_hook.py#L748)：有 a2a 后端用 static，没有 a2a 只能 dynamic。原因是不带 a2a 时所有 EP rank 处理同一批 token、最后 all-reduce 求和，各 rank 必须对同一个 token 挑同一个副本，static 每个 rank 查的表不同，会直接出错。
 
-4.9 节的结果是 static 的均衡度略低于 dynamic（0.943 对 0.968）：同一节点内的源 rank 都挑同一个本地副本，副本之间不一定平分，而 EPLB 规划时假设副本平分负载。差距不大，static 换来的是更少的跨节点流量。
+4.9 节的结果是 static 的均衡度略低于 dynamic（0.943 对 0.968）：同一节点内的源 rank 都挑同一个本地副本，副本之间的负载会出现偏差，而 EPLB 规划时假设副本平分负载。差距不大，static 换来的是更少的跨节点流量。
 
 ## 2.11 TBO：一批切两半，计算和通信错开
 
@@ -226,7 +226,7 @@ TBO 有代价。小 batch 时注意力和专家都卡在读权重上，切成两
 
 SBO（single-batch overlap）是另一种思路，不切批，在一个 micro-batch 内部让通信和计算重叠，参数是 --enable-single-batch-overlap[（exec\_.py:1062）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/exec_.py#L1062)，适合 batch 小、切两半不划算的 decode。
 
-## 2.12 单机怎么选
+## 2.12 单机并行方案选型
 
 单机 8 卡，按模型和负载分三种情况：
 
@@ -246,7 +246,7 @@ LMSYS 在 12 个节点、96 张 H100 上的部署[[1]](https://www.lmsys.org/blo
 
 GB200 NVL72 上同样的套路走得更远，72 张卡在一个 NVLink 域内，decode 的 EP72 不再跨 RDMA[[16]](https://www.lmsys.org/blog/2025-06-16-gb200-part-1/)。字节跳动的 MegaScale-Infer 把注意力和专家拆到不同的卡组上，各自按最合适的并行度扩展，中间用 M:N 的通信库连起来，是 DP Attention 加 EP 再往前一步的做法[[17]](https://arxiv.org/abs/2504.02263)。
 
-## 2.14 vLLM 怎么做
+## 2.14 vLLM 的做法
 
 vLLM 的数据并行由 N 个 API server 和 N 个 DP EngineCore 组成，负载均衡有三种方式：内置模式按每个引擎 running 加 waiting 的队列长度选，外部模式交给上游路由，混合模式节点内用内置、节点间用外部[[18]](https://docs.vllm.ai/en/latest/serving/data_parallel_deployment.html)。MoE 用 --enable-expert-parallel 开 EP，all2all 默认 allgather_reducescatter；--enable-eplb 开专家负载均衡，--enable-dbo 开双 batch 重叠，长上下文 decode 用 decode_context_parallel_size 开 DCP[[19]](https://docs.vllm.ai/en/latest/serving/expert_parallel_deployment.html)。
 

@@ -41,9 +41,9 @@
 | 不分页的路线（vAttention）和 SGLang 的 KvVmmArena | 2.9 |
 | mini-sglang 和课程里的简化版差在哪 | 2.10 |
 
-# 第 2 章 原理：请求 → 行 → 槽位 → 页
+# 第 2 章 原理：从请求到行、槽位与页的映射
 
-## 2.1 为什么要分页
+## 2.1 分页的动机与代价
 
 早期的推理系统给每条请求按最大长度预留一段连续显存。请求实际生成多长事先不知道，于是预留量远大于用量；不同请求的预留段之间还会留下放不下新请求的空洞。vLLM 的论文把浪费拆成三类：为未来 token 预留的、预留段内没用满的内部碎片、段与段之间的外部碎片。他们测得当时的系统里只有 20.4% 到 38.2% 的 KV 显存真正存着 token 状态，PagedAttention 把这个比例提到 96.3%，同样延迟下吞吐提高 2 到 4 倍[[1]](https://arxiv.org/abs/2309.06180)。
 
@@ -93,7 +93,7 @@ decode 每条请求只写一个 token，位置是 seq_len − 1。(seq_len − 1
 
 ps=16 时同一个流程就不一样了。A 的 13 个 token 不满一页，进树 0 个，13 个槽位全部归还；C 的系统提示词命中 0 个，11 个 token 全部重算。这就是「比一页短的前缀命中不了」的最小例子。
 
-## 2.5 page size 怎么选：论文和模拟
+## 2.5 page size 的选择：论文与模拟
 
 vLLM 论文专门做过块大小的消融。块太小，kernel 每次读的 KV 太少，GPU 的并行度用不满；块太大，内部碎片变多，前缀共享的粒度变粗。ShareGPT 这类长对话上 16 到 128 表现都不错，Alpaca 这类短请求上 16 和 32 最好，再大就明显变差，所以 vLLM 默认取 16[[1]](https://arxiv.org/abs/2309.06180)。zero-to-sglang 课程第 7 章的说法相同：常见实现用 16，再按负载评估 32 或 64[[2]](https://github.com/datawhalechina/zero-to-sglang)。
 
@@ -160,7 +160,7 @@ allocate_paged 对每条请求算 div_ceil(cached_len, ps) 到 div_ceil(device_l
 
 课程第 7 章（[PagedKVCache 与显存管理](https://github.com/datawhalechina/zero-to-sglang/blob/main/course-material/ch/part2/第7章_PagedKVCache与显存管理.md)）讲的是 vLLM 式的块表和 PagedAttention 的读取路径：内存合并访问、共享内存暂存，以及在线 softmax 保证分块计算和整段计算数学上等价[[2]](https://github.com/datawhalechina/zero-to-sglang)。读主干时按这个顺序走：先用课程理解为什么分页不改变 attention 的结果，再用 mini-sglang 看最小的分页分配器，最后读 paged.py 里的三段式和 need_sort。
 
-## 2.11 vLLM 怎么做
+## 2.11 vLLM 的做法
 
 vLLM 的 KV 按块管理，CUDA 上默认块大小 16 个 token。KVCacheManager 给每条请求维护一张 block table，BlockPool 管所有物理块，空闲块串在一个双向链表 FreeKVCacheBlockQueue 上，取块从队头拿，还块挂回队尾[[9]](https://github.com/vllm-project/vllm/blob/a23fd9903418de0e1d3757bb23e2f1697eb066f3/vllm/v1/core/kv_cache_manager.py)[[10]](https://github.com/vllm-project/vllm/blob/a23fd9903418de0e1d3757bb23e2f1697eb066f3/vllm/v1/core/block_pool.py)。这就是 PagedAttention 论文里的设计，块是分配、共享和驱逐的最小单位。
 
@@ -199,7 +199,7 @@ SGLang 多了一层 token 级映射：req_to_token 记下每条请求每个位�
 | 17 | [paged.py:376 \_release_page_ids](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/allocator/paged.py#L376) | unique 成页号后插回表头；need_sort 时先暂存 |
 | 18 | [invariant_checker.py:79](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler_components/invariant_checker.py#L79) | 空闲 + 可驱逐 + 受保护 + 会话持有 + 未入树 = 总量，不等就报 memory leak |
 
-# 第 4 章 实验：在 CPU 上看槽位怎么发、页怎么还
+# 第 4 章 实验：CPU 上的槽位分配与按页归还
 
 实验都在 CPU 上跑，只用标准库。池子推算用 SGL-02 的账本，模型规格和 GPU 显存来自 common/specs.py。
 

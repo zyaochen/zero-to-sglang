@@ -24,7 +24,7 @@
 
 图上半部分是 64 层的真实布局：16 个重复块，每块 3 层 GDN 加 1 层全注意力。下半部分的两本账和两个附加组件，第 2 章逐项算。
 
-**📎 与系列其他文档的分工**：稠密模型单卡部署的通用算法见 [SGL-23｜实战｜Qwen3-32B：单卡到两卡的 SGLang 部署，以及迁到 Qwen3.8-27B](./23-qwen32b-deploy.md)，那一篇管 KV 一本账，这一篇管状态槽加 KV 两本账。显存和带宽的基础算法见 [SGL-02｜上手｜推理账本：显存、KV 与 Roofline](./02-ledger.md)，FP8 与 FP4 的格式见 [SGL-12｜原理｜量化：FP8、INT4 与 KV 量化怎么选](./12-quantization.md)，EAGLE、DSpark 一类投机解码的原理见 [SGL-13｜原理｜投机解码：EAGLE、MTP、NGRAM 怎么选、怎么调](./13-speculative.md)，HiCache 的设计见 [SGL-14｜原理｜HiCache：显存、主机内存、远端存储三层 KV 缓存](./14-hicache.md)，通用参数调优见 [SGL-17｜实战｜参数调优手册：从日志倒推配置](./17-tuning.md)。本篇只讲这个模型的落地：卡怎么分、池怎么算、命令怎么写、日志怎么核。
+**📎 与系列其他文档的分工**：稠密模型单卡部署的通用算法见 [SGL-23｜实战｜Qwen3-32B：单卡到两卡的 SGLang 部署，以及迁到 Qwen3.8-27B](./23-qwen32b-deploy.md)，那一篇管 KV 一本账，这一篇管状态槽加 KV 两本账。显存和带宽的基础算法见 [SGL-02｜上手｜推理账本：显存、KV 与 Roofline](./02-ledger.md)，FP8 与 FP4 的格式见 [SGL-12｜原理｜量化：FP8、INT4 与 KV 量化怎么选](./12-quantization.md)，EAGLE、DSpark 一类投机解码的原理见 [SGL-13｜原理｜投机解码：EAGLE、MTP、NGRAM 怎么选、怎么调](./13-speculative.md)，HiCache 的设计见 [SGL-14｜原理｜HiCache：显存、主机内存、远端存储三层 KV 缓存](./14-hicache.md)，通用参数调优见 [SGL-17｜实战｜参数调优手册：从日志倒推配置](./17-tuning.md)。本篇只讲这个模型的部署：卡怎么分、池怎么算、命令怎么写、日志怎么核。
 
 # 第 1 章：部署前先回答的问题
 
@@ -83,9 +83,9 @@ TP 切头有约束：全注意力层断言 total_num_heads % attn_tp == 0（[qwe
 | 一个槽折合 KV token | 4698 | 2394 |
 | 默认每请求槽数 S | 5（extra_buffer） | 5 |
 
-# 第 3 章 两个池怎么分：配比、S、D 和 pin
+# 第 3 章 两个池的切分：配比、S、D 与 pin
 
-## 3.1 权重之外的显存怎么切
+## 3.1 权重之外显存的切分规则
 
 加载完权重和固定开销后的剩余显存，由 --mamba-full-memory-ratio 决定两池划分。参数定义在 [schedule.py:220](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/schedule.py#L220)，默认 0.9。SGLang 在 [kv_cache_configurator.py:3352](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/kv_cache_configurator.py#L3352) 附近把剩余显存按 r ÷（1 + r）分给 GDN 状态池，剩下的给 KV 池：配比 0.9 的字面含义是状态池比 KV 池等于 0.9 比 1，即状态池拿不到一半，而不是参数名字面上的九成。
 
@@ -317,21 +317,21 @@ python3 plan.py --model qwen3.5-35b-a3b --gpu h200 --ep 8
 python3 -m unittest test_plan -v          # 17 个用例
 ```
 
-配套 plan.py 与本篇的 Cookbook 配方分工不同：它不产出 sglang 启动命令，只把能在 CPU 上算准的三件事（TP 头整除、GDN 状态槽与 KV 双账、MoE 的 EP 分配）做成可复核的离线账本。17 个单测覆盖 config 结构数字（层拆分、递归状态、conv_dim）、TP 安全集与 KV 头复制/切分、EP 均摊与取余、容量公式自洽，以及 35B-A3B 量化 checkpoint 体积缺失时直接跳过容量数字而不是编造。需要 GPU 的启动命令、5090 实测 pin、冒烟与压测仍以本篇正文和 Cookbook 为准，标待实机。
+配套 plan.py 与本篇的 Cookbook 配方分工不同：它不产出 sglang 启动命令，只把能在 CPU 上算准的三件事（TP 头整除、GDN 状态槽与 KV 双账、MoE 的 EP 分配）做成可复核的离线账本。17 个单测覆盖 config 结构数字（层拆分、递归状态、conv_dim）、TP 安全集与 KV 头复制和切分、EP 均摊与取余、容量公式自洽，以及 35B-A3B 量化 checkpoint 体积缺失时直接跳过容量数字而不是编造。需要 GPU 的启动命令、5090 实测 pin、冒烟与压测仍以本篇正文和 Cookbook 为准，标待实机。
 
 ## 7.2 日志核对清单
 
 | 看什么 | 为什么 |
 |-|-|
 | server_args 最终生效的参数 | 确认 ratio、fraction、chunk、两个 parser、状态精度是不是预期值 |
-| mamba_full_memory_ratio governs the total budget only | 确认配比参数被读到；这行只说明语义，不代表拆分正确 |
+| mamba_full_memory_ratio governs the total budget only | 确认配比参数被读到；这行只说明参数语义，拆分是否合理还要看下面两行 |
 | max_running_requests | 本篇最重要的一行：状态池算出的真实并发上限，和目标并发对不上就回第 3 章 |
 | max_total_num_tokens | KV 池真实 token 数，和 plan.py 的估算对，对不上先查口径差异（padding 槽、投机缓冲），不要把估算当精确值 |
 | 草稿模型加载行与 accept len | 开了投机但接受长度一直是 1.0，先查草稿模型有没有真正加载 |
 | state-drift 告警 | 固定环配 bf16 状态时出现，确认是预期配置而不是写错精度 |
 | FP8 / Marlin / W4A4 内核分发行 | 确认 NVFP4 在 Hopper 上没有静默退回 W4A16，FP8 在 Ada 上走的是 Triton |
 
-运行期再看调度器周期日志（[Decode batch](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler_components/metrics_reporter.py#L963)）：#running-req、token usage、#queue-req。通用判据沿用 [SGL-17｜实战｜参数调优手册：从日志倒推配置](./17-tuning.md)：token usage 长期大于 0.9 是池打满，队列持续堆积且 usage 不高是准入或配比问题，健康队列的具体长度要按自己的 SLA 和重试策略定，没有通用常数；但这个模型要多看一个数，running-req 是不是贴着 max_running_requests 而 KV token usage 很低：贴着状态上限、KV 却空着，就是配比仍偏向 KV，调高 ratio 或改用 pin。
+运行期再看调度器周期日志（[Decode batch](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler_components/metrics_reporter.py#L963)）：#running-req、token usage、#queue-req。通用判据沿用 [SGL-17｜实战｜参数调优手册：从日志倒推配置](./17-tuning.md)：token usage 长期大于 0.9 说明池已用满，队列持续堆积且 usage 不高是准入或配比问题，健康队列的具体长度要按自己的 SLA 和重试策略定，没有通用常数；但这个模型要多看一个数，running-req 是不是贴着 max_running_requests 而 KV token usage 很低：贴着状态上限、KV 却空着，就是配比仍偏向 KV，调高 ratio 或改用 pin。
 
 ## 7.3 冒烟和压测
 
@@ -386,7 +386,7 @@ vLLM 0.17.0 起有这个模型的官方配方，思路相近、参数不同。BF
 
 > 💡 **踩过的坑**：**KV 池一百多万 token，并发卡在三十几，日志没有任何报错**。默认 ratio 0.9 给状态池分少了，状态槽先用完。按 3.2 节公式用平均请求长度算平衡值，或直接 --max-mamba-cache-size 钉死，起服务后看 max_running_requests 核对。
 
-> 💡 **踩过的坑**：**5090 上照搬 H200 的 fraction 0.85，启动就 OOM；自己调到 0.92，跑起来又在长 prefill 时被杀**。这张卡每一格都实测过：DFlash2 是 0.91 加 chunk 1024，fraction 放得下池不代表放得下 chunk 激活。pin 直接抄 4.4 节 Cookbook 的实测格，plan.py 不产出 fraction pin，别手估也别指望脚本代填。
+> 💡 **踩过的坑**：**5090 上照搬 H200 的 fraction 0.85，启动就 OOM；自己调到 0.92，跑起来又在长 prefill 时被杀**。这张卡每一格都实测过：DFlash2 是 0.91 加 chunk 1024，fraction 放得下两池时，仍可能放不下 chunk 激活。pin 直接抄 4.4 节 Cookbook 的实测格，plan.py 不产出 fraction pin，别手估也别指望脚本代填。
 
 > 💡 **踩过的坑**：**DGX Spark 上 fraction 0.85，服务偶发消失，没有 traceback**。是 earlyoom 按统一内存余量杀的进程，exit code -15，journalctl 能查到。钉 0.80，重启判断看 /proc/meminfo 的 MemAvailable，不看 nvidia-smi。
 
@@ -406,7 +406,7 @@ vLLM 0.17.0 起有这个模型的官方配方，思路相近、参数不同。BF
 
 量化路线第一次明显地被张量核代际而不是显存大小决定。Hopper 上的最优解在 Blackwell 上会静默退回慢速内核，反过来 5090 离开 NVFP4 几乎不可服务。Cookbook 用 202 格全量 GSM8K 把「能不能跑」和「跑起来分数掉不掉」一次性回答了，这种逐格实测的方式比给一组推荐参数可靠得多；我们在小卡上直接复用这些钉死值，不做二次估算。
 
-值得警惕的反而是那些被机器人关掉的 issue。开源仓库里「无活动关闭」只代表没有人跟进，不代表问题消失；HiCache 的两个例子说明，在新架构上组合冷门特性时，issue 状态和修复 PR 是否合并必须自己查一遍，不能默认主干已经能用。
+值得警惕的反而是那些被机器人关掉的 issue。开源仓库里「无活动关闭」只说明长时间没人跟进，问题本身仍在；HiCache 的两个例子说明，在新架构上组合冷门特性时，issue 状态和修复 PR 是否合并必须自己查一遍，不能默认主干已经能用。
 
 # 第 10 章：上线前核对
 

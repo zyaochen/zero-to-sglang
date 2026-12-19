@@ -58,9 +58,9 @@
 | 哪条链路比重算便宜，前缀多长才回本 | 2.8、4.1 |
 | 参数被改写、启动失败 | 4.5 |
 
-# 第 2 章 原理：三层怎么放，什么时候搬，搬回来值不值
+# 第 2 章 原理：三层组织、搬运时机与回本模型
 
-## 2.1 为什么要分层：前缀的工作集远大于显存
+## 2.1 分层动机：前缀工作集远大于显存
 
 [SGL-08｜原理｜RadixAttention：基数树的匹配、插入、加锁与驱逐](./08-radix-attention.md) 讲过，RadixAttention 把算过的 KV 按前缀组织成一棵树，新请求和老请求共享的前缀直接复用。它的上限是显存：KV 池满了，LRU 把最久没用的叶子淘汰掉，被淘汰的前缀下次来只能重算。Llama-3.1-8B 每 token 的 KV 是 32 层 × 8 个 KV 头 × 128 维 × 2（K 和 V）× 2 字节 = 128 KiB，一张 H100 扣掉权重和激活后能放 415k token，也就是 12 个 32K 上下文的会话。多轮对话、编程 Agent、带长系统提示词的 RAG，活跃会话的前缀加起来常常是这个数的几倍到几十倍。
 
@@ -100,7 +100,7 @@ ratio 2 时多出一倍容量。write_back 下，主机池只装被挤出来的�
 
 ## 2.4 加载：按层搬回，和计算重叠
 
-调度器决定让一条主机命中的请求进 batch 时，init_load_back 调 load_back[（unified_radix_cache.py:1881）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/unified_radix_cache.py#L1881)：先锁住这条路径，在显存池里分配同样多的槽位，把「主机下标 → 显存下标」包成一个 CacheOperation 放进 load_queue[（cache_controller.py:928）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/cache_controller.py#L928)。这一步只登记，不拷贝。拷贝在 forward 开始前由 start_loading 发起[（:1028）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/cache_controller.py#L1028)：这一批所有请求的加载合并成一个操作，提交到一条单独的 H2D stream 上，每拷完一层记一个 CUDA event。
+调度器决定让一条主机命中的请求进 batch 时，init_load_back 调 load_back[（unified_radix_cache.py:1881）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/unified_radix_cache.py#L1881)：先锁住这条路径，在显存池里分配同样多的槽位，把主机下标到显存下标的映射包成一个 CacheOperation 放进 load_queue[（cache_controller.py:928）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/cache_controller.py#L928)。这一步只登记，不拷贝。拷贝在 forward 开始前由 start_loading 发起[（:1028）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/cache_controller.py#L1028)：这一批所有请求的加载合并成一个操作，提交到一条单独的 H2D stream 上，每拷完一层记一个 CUDA event。
 
 计算那一侧的同步点藏在 KV 池的 get_key_buffer 里[（memory_pool.py:2852）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/memory_pool.py#L2852)。注意力后端每次取第 i 层的 K、V，都会先调 LayerDoneCounter.wait_until(i)[（cache_controller.py:102）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/cache_controller.py#L102)，让计算 stream 等第 i 层的 event，前面几层已经到了的不用等。
 
@@ -212,7 +212,7 @@ DeepSeek-V3 在 8 卡 H200 上，激活参数 37B 被 8 卡平分，又是 FP8 �
 
 还有一条容易忽略：预取发生在排队时间里。只要请求排队的时间够长，即使 L3 每 token 比重算慢，搬运也被排队盖住了，不占 GPU 时间。所以「L3 比重算慢」只说明在空闲时它没用；在繁忙时它照样能省下 GPU。判断要不要开 L3，要同时看回本长度和线上的排队时间分布。
 
-## 2.9 怎么选：按负载和链路定配置
+## 2.9 选型对照：按负载和链路定配置
 
 | 场景 | 配置 | 理由 |
 |---|---|---|
@@ -224,7 +224,7 @@ DeepSeek-V3 在 8 卡 H200 上，激活参数 37B 被 8 卡平分，又是 FP8 �
 | 多租户 | 每个租户固定一个 cache_salt | L3 键从第 0 页起隔离，同租户内照常复用 |
 | PD 分离 | prefill 和 decode 都可开，page_first_direct + direct | decode 产生的 KV 也写回 L3，见 [SGL-15｜原理｜PD 分离：prefill 和 decode 拆到两组卡上](./15-pd-disagg.md) |
 
-## 2.10 vLLM 怎么做
+## 2.10 vLLM 的做法
 
 vLLM 把 GPU 之外的 KV 缓存交给 KV connector 框架。最简单的用法是 kv_offloading_size 给 CPU 缓存容量，kv_offloading_backend 选 native 或 lmcache[[14]](https://docs.vllm.ai/en/latest/configuration/engine_args.html)。最近的改动集中在细节上：CPU 层的小命中改为在本步内同步加载，避免为几个块多等一步[[15]](https://github.com/vllm-project/vllm/pull/61961)；OffloadingConnector 开始处理 EAGLE、MTP 分组下不满块的尾部[[16]](https://github.com/vllm-project/vllm/pull/61019)。
 
@@ -598,7 +598,7 @@ L3 要不要开，答案取决于三个数：每 token 的重算代价、每 ran
 
 分层 KV 缓存这条路线会越走越远。CachedAttention、Mooncake、LMCache 和 HiCache 处理的是同一个问题，区别在缓存层放在引擎里还是引擎外、按会话还是按前缀组织。往后的方向大概是三个：KV 压缩让搬运更便宜，按 TP 最小公倍数切头让不同并行度的实例共享 L3，以及 PD 分离以后 prefill 和 decode 两侧都往同一个 L3 写。最后这一条是下一篇的内容。
 
-> 💡 **2026-12 前沿对照（MFlashKV 零 CPU NVMe 路径）**：HiCache 的 L2/L3 仍以主机内存池和存储后端插件为中转。2026 年 12 月随 MiniMax-M4 开源的 **MFlashKV**（MIT）则把 NVMe SSD 队列直接交由加速器驱动：`mflashkv_target.ko` 接管控制器，CUDA warp（本地 NVMe 或 RoCEv2 DOCA GPUNetIO + Hopper TMA）与昇腾 950 AIV（UDMA）经 `submit_batches` / `finish_batches` 直接读写 4 KiB 裸块，无逐 I/O CPU 参与；配合 MSA2 的 16-token = 4 KiB 块与 2 层前瞻，在匹配全 HBM 单请求 TPOT 的同时每 GB KV 存储成本降约 99.4%[[19]](https://arxiv.org/abs/2612.11484)[[20]](https://github.com/MiniMax-AI/MFlashKV)。截至 2026-12-12，SGLang 上游尚无合并的 MFlashKV / MiniMax-M4 后端实现。
+> 💡 **2026-12 前沿对照（MFlashKV 零 CPU NVMe 路径）**：HiCache 的 L2/L3 仍以主机内存池和存储后端插件为中转。2026 年 12 月随 MiniMax-M4 开源的 **MFlashKV**（MIT）则把 NVMe SSD 队列直接交由加速器驱动：`mflashkv_target.ko` 接管控制器，CUDA warp（本地 NVMe 或 RoCEv2 DOCA GPUNetIO + Hopper TMA）与昇腾 950 AIV（UDMA）经 `submit_batches` 与 `finish_batches` 直接读写 4 KiB 裸块，无逐 I/O CPU 参与；配合 MSA2 的 16-token = 4 KiB 块与 2 层前瞻，在匹配全 HBM 单请求 TPOT 的同时每 GB KV 存储成本降约 99.4%[[19]](https://arxiv.org/abs/2612.11484)[[20]](https://github.com/MiniMax-AI/MFlashKV)。截至 2026-12-12，SGLang 上游尚无合并的 MFlashKV / MiniMax-M4 后端实现。
 
 # 第 6 章：上线核对和下一步
 

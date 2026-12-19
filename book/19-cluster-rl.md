@@ -46,7 +46,7 @@
 | rollout 后半段 GPU 空转，超发截停的收益和代价 | 2.7、4.5 |
 | 换权重要多久，慢在哪 | 2.8、4.6 |
 
-# 第 2 章 原理：网关怎么挑机器，RL 循环里引擎做什么
+# 第 2 章 原理：网关路由策略与 RL 循环中的引擎接口
 
 ## 2.1 路由要兼顾的两件事：前缀落在哪台，最忙那台多忙
 
@@ -70,7 +70,7 @@ round_robin 就是一个原子计数器对健康台数取模[（round_robin.rs:3
 
 ## 2.3 哈希环：扩缩容只搬 1/N 的 key，热点要靠负载上限
 
-按会话固定到一台，最直接的办法是 hash(key) % N，可 N 一变几乎所有 key 都换台：4 台加到 5 台，80% 的会话落点变了，缓存全部作废。Karger 等人提出的一致性哈希把机器和 key 都哈希到同一个环上，key 顺时针找到的第一台机器就是它的归属；加一台机器只接走它在环上那一段的 key，期望搬走 1/(N+1)[[5]](https://doi.org/10.1145/258533.258660)。4.4 节实测 4→5 台搬 20.6%，取模搬 79.7%。
+按会话固定到一台，最直接的办法是 hash(key) % N，可 N 一变几乎所有 key 都换台：4 台加到 5 台，80% 的会话落点变了，缓存全部作废。Karger 等人提出的一致性哈希把机器和 key 都哈希到同一个环上，key 顺时针找到的第一台机器就是它的归属；加一台机器只接走它在环上那一段的 key，期望搬走 1/(N+1)[[5]](https://doi.org/10.1145/258533.258660)。4.4 节实测 4 台扩到 5 台搬 20.6%，取模搬 79.7%。
 
 每台机器只在环上放一个点时，各台分到的弧长差别很大，4 台里最忙的一台能拿到平均的 2.5 倍。所以每台放很多个虚节点，SGLang 网关是每台 150 个、用 blake3 哈希[（worker_registry.rs:31）](https://github.com/sgl-project/sglang/blob/8fabf5e/sgl-model-gateway/src/core/worker_registry.rs#L31)，4 台时最忙一台降到平均的 1.07 倍。虚节点只解决 key 数量的均衡，解决不了 key 热度的不均：一个热会话发的请求再多，也只落在一台上。Mirrokni 等人给出的修正是给每台设负载上限，超过平均的 (1+ε) 倍就顺着环往下找[[6]](https://arxiv.org/abs/1608.01350)，Google 和 Vimeo 都在负载均衡里用过这个办法。
 
@@ -158,7 +158,7 @@ Moonshot 开源的 checkpoint-engine 是这条路做到极致的样子：权重�
 
 它的 README 给了几组实测，按每卡字节数反推，单机 8 卡每卡有效带宽 7.6 到 9.4 GB/s，两机 16 卡 4.1 到 4.5 GB/s，4.6 节的估算就用这组数校准。和 NVLink 几百 GB/s 的标称值比，这个数说明 refit 的瓶颈在 H2D 和 reload，优化方向是流水和重叠，不是换更快的互联。
 
-## 2.9 vLLM 怎么做
+## 2.9 vLLM 的做法
 
 RL rollout 需要推理引擎让出显存、接收新权重。vLLM 的 sleep mode 分两级：level 1 把权重卸到 CPU、丢弃 KV，醒来时拷回；level 2 权重和 KV 都丢，醒来后要通过 collective_rpc 调 reload_weights 重新加载[[19]](https://docs.vllm.ai/en/latest/features/sleep_mode.html)。
 
@@ -498,7 +498,7 @@ OK
 | --eviction-interval-secs / --max-tree-size | 120 s（Python 60 s）/ 2^26 字符 | 网关近似树多久按 LRU 压一次、每台最多记多少字符 | 树估匹配率明显低于副本 cache_hit_rate 时调大 max_tree_size；网关内存紧时才调小 |
 | --prefix-token-count / --prefix-hash-load-factor | 256 / 1.25 | prefix_hash 取前多少个 token 上环、目标台超过平均几倍就改投 | 要按会话亲和时让 prefix_token_count 越过 system prompt；热点明显时把 load_factor 往 1.1 拧 |
 | SGLANG_ROUTER_P2C_LOAD_METRIC | tokens | power_of_two 比 token 快照、在途数，还是全体最少在途 | 请求长短差异大时 tokens 更准，但都受 5 s 轮询的旧快照限制 |
-| --retry-max-retries / --cb-failure-threshold / --cb-timeout-duration-secs | 5 / 10 / 60 s | 失败重试几次、连续失败几次熔断、多久半开试探 | 副本重启慢时把熔断超时调长，避免刚起来就被打满；长请求多时少重试，重试会放大负载 |
+| --retry-max-retries / --cb-failure-threshold / --cb-timeout-duration-secs | 5 / 10 / 60 s | 失败重试几次、连续失败几次熔断、多久半开试探 | 副本重启慢时把熔断超时调长，避免刚起来就被瞬间流量压垮；长请求多时少重试，重试会放大负载 |
 | --max-concurrent-requests / --queue-size | -1（不限）/ 100 | 网关层的并发上限和排队长度 | 副本 KV 已经顶满、retract 频繁时在网关限流，比让副本自己 retract 便宜 |
 | 引擎 --grpc-mode | 关 | 副本走 gRPC，网关自己分词，策略能拿到 token | 用 prefix_hash 必须开；网关同时要 --model-path 和 grpc:// 地址 |
 | --enable-memory-saver | 关 | release / resume_memory_occupation 能交出和拿回显存 | co-located 部署必开；分离部署不用开 |
@@ -545,7 +545,7 @@ RL 这一半，我们的判断是 rollout 的瓶颈会长期是长尾，而不�
 
 权重同步是最容易被低估的一笔账。小模型几秒钟，没人在意；到了几百 B 的 MoE，逐张量一次调用能比 rollout 还长。checkpoint-engine 的数据说明真实瓶颈在 H2D 和 reload，互联带宽反倒富余[[18]](https://github.com/MoonshotAI/checkpoint-engine)，所以优化顺序是先减调用次数（按桶），再做流水重叠，最后才轮到换网络。和 PD 分离一样[[27]](https://arxiv.org/abs/2401.09670)，训练和推理分开部署换来的是各自独立扩缩，付出的是一次跨进程的状态搬运；这笔搬运账算清楚了，分离还是 co-located 才有依据。估算方法见 4.6 节，参数换成自己的实测值重跑一遍就行。
 
-> 💡 **2026-12 万亿 RL 底座前沿对照（Forge V2.0）**：在 2.74T 多模态 28 专家 RL + MOPD 规模下，MiniMax-M4 的 Forge V2.0 在本章讨论的四个痛点上都给出了激进解法[[28]](https://arxiv.org/abs/2612.11484)：① 多教师切换用 **Delta 专家热切换**（增量仅占全量 1%–10%，3T 模型切换 <10 秒）加约 7 秒 HBM 常驻快速恢复；② 共享前缀分支用 **Tree-MSA** 与主路径优先打包减少重复计算；③ 用 **Rollout 驱动的 EPLB** 实时重排热点专家（训练 +15%、解码 +18%、预填充 +6%）；④ 针对投机解码草稿在在线 RL 中的漂移，用 **DSpark 锚点重放（RAR）** 把期望接受长度稳在 4.4–4.6（阻止 4.42 → 4.23 退化）。
+> 💡 **2026-12 万亿 RL 底座前沿对照（Forge V2.0）**：在 2.74T 多模态 28 专家 RL + MOPD 规模下，MiniMax-M4 的 Forge V2.0 在本章讨论的四个痛点上都给出了激进解法[[28]](https://arxiv.org/abs/2612.11484)：① 多教师切换用 **Delta 专家热切换**（增量仅占全量 1%–10%，3T 模型切换 <10 秒）加约 7 秒 HBM 常驻快速恢复；② 共享前缀分支用 **Tree-MSA** 与主路径优先打包减少重复计算；③ 用 **Rollout 驱动的 EPLB** 实时重排热点专家（训练 +15%、解码 +18%、预填充 +6%）；④ 针对投机解码草稿在在线 RL 中的漂移，用 **DSpark 锚点重放（RAR）** 把期望接受长度稳在 4.4–4.6（阻止从 4.42 退化到 4.23）。
 
 # 第 6 章：上线核对和下一步
 
@@ -554,7 +554,7 @@ RL 这一半，我们的判断是 rollout 的瓶颈会长期是长尾，而不�
 > - 用 prefix_hash 时副本是 --grpc-mode、网关是 grpc:// 加 --model-path；用 consistent_hashing 时客户端带了 X-SMG-Routing-Key
 > - 监控里同时有各副本的 cache_hit_rate、在途数和网关侧 TTFT p99；树估匹配率和副本命中率的差有面板
 > - 加减副本走网关的 POST /workers 和 DELETE /workers/{id}，演练过一次摘台，命中率和尾延迟的变化在预期内
-> -  RL step 的接口顺序是 pause(retract) → begin → update×N → end → continue，flush 和版本号随更新接口一起给，没有在 retract 之后单独调 /update_weight_version
+> -  RL step 的接口顺序依次为 pause(retract)、begin、update×N、end、continue，flush 和版本号随更新接口一起给，没有在 retract 之后单独调 /update_weight_version
 > - MoE 或张量数上万的模型用 flattened_bucket，量过一次 refit 的耗时，确认了慢在带宽还是调用次数
 > - 开了超发截停时训练端读 weight_versions、做了 off-policy 修正并限制最大滞后；训练批的长度分布有监控
 > -  co-located 部署带 --enable-memory-saver 启动，release 之前引擎里没有请求

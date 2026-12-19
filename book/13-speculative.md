@@ -61,7 +61,7 @@
 
 # 第 2 章 原理：猜、验、接受，以及什么时候不该猜
 
-## 2.1 为什么能投机：decode 时算力闲着
+## 2.1 投机解码的收益来源：decode 阶段的闲置算力
 
 decode 一步只给每个请求算一个 token，GEMM 的形状是 batch × hidden 乘 hidden × hidden，batch 小时算术强度只有 batch 那么大，远低于 H100 BF16 的拐点（989 TFLOPS ÷ 3.35 TB/s ≈ 295 FLOP/字节，对应每次读权重摊给约 295 个 token）[[4]](https://www.nvidia.com/en-us/data-center/h100/)[[5]](https://dl.acm.org/doi/10.1145/1498765.1498785)。
 
@@ -211,7 +211,7 @@ steps=0 就是不投机，所以默认配置在 batch 64 以上自动关掉投�
 
 切换 steps 要配合 CUDA Graph。草稿和验证的图按 batch 档位和 steps 分别捕获，[SGL-09｜原理｜Overlap 调度与 CUDA Graph：把 CPU 开销藏到 GPU 后面](./09-overlap-cudagraph.md) 讲过 batch 先补齐到不小于它的图尺寸。adaptive 的路由也分两步[（:342）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/speculative/adaptive_spec_params.py#L342)：先把 batch 补齐到 CUDA Graph 尺寸，再找不超过这个尺寸的最大槽位。batch 9 补到 12，落进 8 号槽位；batch 33 补到 48，落进 32 号槽位。起始 steps 不在某个槽位的候选里时，构造函数取候选的中位数，所以 32 号槽位从 1 起步。每个槽位各自维护 EMA，batch 在档位间跳动时互不污染。
 
-## 2.9 怎么选
+## 2.9 投机解码方案选型
 
 把前面几节合起来，按模型和负载给一个起点。参数写成 (steps, topk, num_draft_tokens)。
 
@@ -228,7 +228,7 @@ steps=0 就是不投机，所以默认配置在 batch 64 以上自动关掉投�
 
 表里的参数只是起点，最终要用 bench_speculative.py 在自己的 prompt 和并发上扫一遍，这是 SGLang 源码和文档都推荐的做法[[1]](https://docs.sglang.io/docs/advanced_features/speculative_decoding)。4.11 节给出完整的命令。
 
-## 2.10 vLLM 怎么做
+## 2.10 vLLM 的做法
 
 vLLM 用一个 --speculative-config 的 JSON 配置投机解码，method 可选 ngram、draft_model、suffix、eagle、eagle3、MTP、dflash、dspark，num_speculative_tokens 定草稿长度[[20]](https://docs.vllm.ai/en/latest/features/speculative_decoding/)[[21]](https://github.com/vllm-project/vllm/blob/a23fd9903418de0e1d3757bb23e2f1697eb066f3/vllm/config/speculative.py)。
 

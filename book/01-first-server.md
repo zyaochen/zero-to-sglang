@@ -13,14 +13,14 @@
 1. **启动日志是一份显存账单，先预测再启动**。日志里的 KV 池大小由一条确定的公式算出：显存档位决定 chunked prefill 和 CUDA Graph 的规模，规模决定预留，预留决定 mem_fraction_static，再从加载权重后的空闲显存里扣掉预留，剩下的全给 KV。H100 跑 Qwen3-8B，公式预测约 367k token，构造日志里是 36.5 万[[1]](https://github.com/sgl-project/sglang)。
 2. **8 个阶段，每个阶段都在日志里留一行**。解析参数、拉起子进程、加载权重、建 KV 池、捕获 CUDA Graph、打印调度上限、HTTP 监听、预热通过。卡在哪一步，就去查那一步的日志。
 3. **/ready 和 /health 是两种语义。**/ready 只读状态位，/health 会真的生成 1 个 token，20 秒内收不到 Scheduler 的回包就返回 503，同时把状态位置为 UnHealthy，连带 /ready 也变成 503。探针配错，最常见的后果是服务在大流量下被反复重启[[2]](https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/)。
-4. **采样参数默认取模型自带的 generation_config.json**。客户端不传 temperature 时，服务端用的是模型推荐值，不一定是 1.0。跨引擎对比时，两边不显式对齐采样参数，结果就不可比[[3]](https://docs.sglang.io/docs/advanced_features/server_arguments)。
+4. **采样参数默认取模型自带的 generation_config.json**。客户端不传 temperature 时，服务端默认采用模型推荐值，不会固定取 1.0。跨引擎对比时，两边不显式对齐采样参数，结果就不可比[[3]](https://docs.sglang.io/docs/advanced_features/server_arguments)。
 5. **原生 /generate 的流式输出默认每条返回累计文本**。OpenAI 接口返回增量 delta，原生接口返回从头到当前的全文。客户端照搬 OpenAI 的拼接逻辑会得到重复文本。
 
 ![一次启动走过八个阶段，每个阶段都在日志里留一行](assets/01-first-server/fig-01.svg)
 
 **📎 与系列其他文档的分工**：本篇只讲单卡单实例：装好、起服务、发出第一条请求、读懂启动日志。多卡部署留给 [SGL-11｜原理｜并行：TP、DP Attention、EP 怎么组合](./11-parallelism.md)，账本的完整推导留给 [SGL-02｜上手｜推理账本：显存、KV 与 Roofline](./02-ledger.md)，压测方法留给 [SGL-03｜上手｜指标与压测：TTFT、TPOT、ITL 与 goodput](./03-bench.md)，请求在三个进程之间的完整路径留给 [SGL-04｜原理｜请求旅程：从 HTTP 到流式返回](./04-request-path.md)。
 
-# 第 1 章 问题：服务起来了，然后呢
+# 第 1 章 问题：服务启动后的对账与排障
 
 按官方快速上手，一条命令就能把服务拉起来[[4]](https://docs.sglang.io/docs/get-started/quickstart)。麻烦在后面：KV 池为什么只有这么多 token，并发上不去是显存不够还是参数没调，模型输出为什么和本地 transformers 不一样，Kubernetes 为什么把刚起来的 Pod 杀掉。这些问题的答案都在启动日志里，只是大多数人只看最后一行 fired up。
 
@@ -94,7 +94,7 @@ L 是层数，H${}_{kv}$ 是 KV 头数，s 是元素字节数（BF16 为 2）。
 
 表中数字由 [estimate_startup.py](../01-first-server/estimate_startup.py) 算出。几个规律：H100 和 A100 80GB 的 KV 容量几乎一样，H100 的优势在算力和带宽，容量上没有。H200 多出的 61 GB 全部进了 KV 池，容量翻倍还多。FP8 KV 让 token 数直接翻倍，代价是精度，见 [SGL-12｜原理｜量化：FP8、INT4 与 KV 量化怎么选](./12-quantization.md)。70B 在 4 卡上每卡 KV 头只剩 2 个，单 token 只占 80 KB，但满长 128K 的请求也只能放 3 条。
 
-## 2.3 为什么要捕获 CUDA Graph
+## 2.3 CUDA Graph 的收益与代价
 
 decode 每一步只为每条请求算 1 个 token，GPU 上的计算很少，但一次前向要发射几百个 kernel。每次发射在 CPU 侧要几微秒，几百次加起来是毫秒级，和 H100 上 8B 模型单步约 5 ms 的读权重时间在同一量级。CUDA Graph 把一整串 kernel 录制成一张图，之后一次提交就能重放，CPU 开销几乎归零[[9]](https://developer.nvidia.com/blog/cuda-graphs/)。
 
@@ -102,7 +102,7 @@ decode 每一步只为每条请求算 1 个 token，GPU 上的计算很少，但
 
 > 💡 **踩过的坑**：我们为了加快启动加上 --disable-cuda-graph。结果小 batch 的 decode 退回 eager，单请求 ITL 变成原来的一倍以上，这个开关只适合调试。后来改用 --cuda-graph-max-bs-decode 少捕获几档，或者用 SGL-17 里讲的缓存与预热手段缩短启动。
 
-## 2.4 vLLM 怎么做
+## 2.4 vLLM 的做法
 
 vLLM 起服务的命令是 vllm serve 加模型名，默认监听 8000 端口，SGLang 默认是 30000[[10]](https://docs.vllm.ai/en/latest/getting_started/quickstart.html)。显存预算的思路相反。vLLM 用 gpu_memory_utilization 表示这个实例最多占整卡多少，默认 0.92；启动时先跑一次 profile_run 测出激活峰值，再估出 CUDA Graph 要的显存，预算减去这两项和权重，剩下的才分给 KV[[11]](https://github.com/vllm-project/vllm/blob/a23fd9903418de0e1d3757bb23e2f1697eb066f3/vllm/config/cache.py)。SGLang 的 mem_fraction_static 管的是权重加 KV 这块静态占用，剩余部分留给激活和图，不在启动时实测。
 
@@ -130,7 +130,7 @@ KV 能装多少，两边的启动日志里都有。vLLM 打印 KV cache size 和
 
 | 顺序 | 位置 | 做什么 |
 |-|-|-|
-| 1 | [serve.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/cli/serve.py) serve → \_run_llm | 判断是 LLM 还是扩散模型，调用 prepare_server_args 解析命令行，交给 run_server |
+| 1 | [serve.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/cli/serve.py) serve 调用 \_run_llm | 判断是 LLM 还是扩散模型，调用 prepare_server_args 解析命令行，交给 run_server |
 | 2 | [launch_server.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/launch_server.py) run_server | resolve_once() 一次性推导所有默认值，上面的显存启发式就在这里跑；然后按 gRPC 或 HTTP 模式分发 |
 | 3 | [memory_hook.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/memory_hook.py) handle_gpu_memory_settings | 按显存档位定 chunked_prefill_size、CUDA Graph 档位，算出 mem_fraction_static |
 | 4 | [http_server.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/entrypoints/http_server.py) launch_server | 调用 Engine.\_launch_subprocesses，再启动 uvicorn |
@@ -364,7 +364,7 @@ Decode batch, #running-req: 300, #token: 310000, token usage: 0.85, cuda graph: 
 
 > 💡 **踩过的坑**：我们照着旧教程用 python -m sglang.launch_server、--enable-dp-attention、sglang.bench_serving。这些入口在主干仍可用，但有的已标记弃用，有的参数被拆分改名。现在一律以 sglang serve --help 的输出为准。
 
-## 5.3 探针怎么配
+## 5.3 探针配置
 
 Kubernetes 的三种探针各管一件事：startupProbe 管启动期，readinessProbe 决定是否接流量，livenessProbe 决定是否重启[[2]](https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/)。对应到 SGLang：
 

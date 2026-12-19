@@ -46,7 +46,7 @@
 
 # 第 2 章 原理：三进程、三通道、两套节拍
 
-## 2.1 为什么是三个进程
+## 2.1 三个进程的分工逻辑
 
 引擎启动时，[engine.py:1002](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/entrypoints/engine.py#L1002) 附近的主进程先起好 HTTP 服务和 TokenizerManager，然后显式拉起两个 multiprocessing 子进程：调度器在 [engine.py:956](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/entrypoints/engine.py#L956)，反分词器在 [engine.py:1062](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/entrypoints/engine.py#L1062)，反分词器的进程名特意设成 sglang::detokenizer，在 top 里一眼能认出来。
 
@@ -64,9 +64,9 @@
 
 | 通道参数 | 方向 | 套接字类型 | 载荷类型 |
 |-|-|-|-|
-| scheduler_input_ipc_name | 主进程 → Scheduler | PUSH → PULL | TokenizedGenerateReqInput（或 AbortReq） |
-| detokenizer_ipc_name | Scheduler → Detokenizer | PUSH → PULL | BatchTokenIDOutput（token id 批次） |
-| tokenizer_ipc_name | Detokenizer → 主进程 | PUSH → PULL（主进程 bind） | BatchStrOutput（文本增量批次） |
+| scheduler_input_ipc_name | 主进程发往 Scheduler | PUSH 到 PULL | TokenizedGenerateReqInput（或 AbortReq） |
+| detokenizer_ipc_name | Scheduler 发往 Detokenizer | PUSH 到 PULL | BatchTokenIDOutput（token id 批次） |
+| tokenizer_ipc_name | Detokenizer 发回主进程 | PUSH 到 PULL（主进程 bind） | BatchStrOutput（文本增量批次） |
 
 ZMQ 在这里承担的是「带缓冲的、单向的、成批的字节管道」：PUSH/PULL 模式天然做负载分发和背压缓冲，一个 send 是一条完整消息不会半包，比手写 socket 加长度前缀省事得多[[2]](https://zguide.zeromq.org/docs/chapter3/)。主进程在 tokenizer_ipc_name 上 bind，反分词器去 connect，所以无论子进程起得多慢，回传通道的接收端始终先在。
 
@@ -103,7 +103,7 @@ ZMQ 在这里承担的是「带缓冲的、单向的、成批的字节管道」�
 
 这是全篇最绕的一块，先看现象，再看状态机。
 
-模型输出的是 token id。BPE/SentencePiece 一类 tokenizer 里，一个 token 不一定对应完整字符的完整字节；而在这个模拟配套里为了把问题放大，干脆让一个汉字的 3 个 UTF-8 字节分 3 个 decode step 到达。线上真实情况同理：任何 tokenizer 都可能让一个多字节字符跨 token，增量解码时末尾出现半个字符是常态。如果直接把 bytes 解成字符串往外发，UTF-8 解码失败的半截会变成 U+FFFD（�），用户屏幕上先闪一个乱码，下一轮又没法撤回。
+模型输出的是 token id。BPE/SentencePiece 一类 tokenizer 里，单个 token 可能只包含多字节字符的一部分；而在这个模拟配套里为了把问题放大，干脆让一个汉字的 3 个 UTF-8 字节分 3 个 decode step 到达。线上真实情况同理：任何 tokenizer 都可能让一个多字节字符跨 token，增量解码时末尾出现半个字符是常态。如果直接把 bytes 解成字符串往外发，UTF-8 解码失败的半截会变成 U+FFFD（�），用户屏幕上先闪一个乱码，下一轮又没法撤回。
 
 ![半个汉字不能发：surr/read 两个偏移让多字节字符在完整到达后一次输出](assets/04-request-path/fig-03.svg)
 
@@ -134,11 +134,11 @@ find_printable_text 在 [utils.py:345](https://github.com/sgl-project/sglang/blo
 
 | 段 | 时间戳边界 | 大小与影响因素 |
 |-|-|-|
-| 1 分词 + 参数合并 | created_time → tokenize_finish_time | 通常亚毫秒；慢 tokenizer、长 prompt、分词 worker 排队时上涨 |
-| 2 IPC + 排队 | tokenize_finish_time → scheduler_recv_time → wait_queue_entry_time → forward_entry_time | 轻载时只是一次 PUSH/PULL；过载时 waiting 队列是绝对大头 |
-| 3 prefill | forward_entry_time → prefill_finished_time | 通常是轻载下的大头，随输入长度近似线性；chunked 时跨多轮调度 |
-| 4 采样 + 输出 IPC + 反分词 | prefill_finished_time → 反分词批量 decode → BatchStrOutput | 一个 token 的采样很快；反分词是批量做的，batch 大时毫秒级 |
-| 5 回传唤醒 + SSE | first_token_time → response_sent_to_client_time | 协程唤醒、JSON 序列化、一帧 SSE；group notify 可能多等一组 |
+| 1 分词 + 参数合并 | created_time 到 tokenize_finish_time | 通常亚毫秒；慢 tokenizer、长 prompt、分词 worker 排队时上涨 |
+| 2 IPC + 排队 | tokenize_finish_time 经 scheduler_recv_time、wait_queue_entry_time 到 forward_entry_time | 轻载时只是一次 PUSH/PULL；过载时 waiting 队列是绝对大头 |
+| 3 prefill | forward_entry_time 到 prefill_finished_time | 通常是轻载下的大头，随输入长度近似线性；chunked 时跨多轮调度 |
+| 4 采样 + 输出 IPC + 反分词 | prefill_finished_time 经反分词批量 decode 到 BatchStrOutput | 一个 token 的采样很快；反分词是批量做的，batch 大时毫秒级 |
+| 5 回传唤醒 + SSE | first_token_time 到 response_sent_to_client_time | 协程唤醒、JSON 序列化、一帧 SSE；group notify 可能多等一组 |
 
 两个写入点值得专门记住。[tokenizer_manager.py:2736](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/tokenizer_manager.py#L2736) 是 first_token_time 在整条路径上唯一的写入位置，在 handle_loop 处理回传批次、确认这是该请求第一条非空输出时写。
 
@@ -156,7 +156,7 @@ response_sent_to_client_time 在 \_stream_one_response 真正把 chunk yield 出
 
 /v1/chat/completions 走同一个 TokenizerManager，差别只在 HTTP 层：chat 模板渲染在分词前，delta 文本按 OpenAI 的 choices[].delta.content 切片，在 serving_chat.py 里完成。理解了原生路径，OpenAI 兼容层就是多一层格式翻译。
 
-## 2.7 vLLM 怎么做
+## 2.7 vLLM 的做法
 
 vLLM v1 的进程拓扑只有两层。API server 进程里跑 FastAPI、分词和输出处理；EngineCore 进程跑调度器，再为每张 GPU 拉一个 worker 进程，两层之间用 ZMQ 通信[[9]](https://docs.vllm.ai/en/latest/design/arch_overview.html)[[10]](https://docs.vllm.ai/en/latest/design/multiprocessing.html)。反分词放在 API server 的输出处理循环里，用增量的 DecodeStream 逐 token 解码[[1]](https://github.com/vllm-project/vllm/blob/a23fd9903418de0e1d3757bb23e2f1697eb066f3/vllm/v1/engine/detokenizer.py)。API server 不够用时用 --api-server-count 横向加进程，开 DP 时默认与 DP 规模相同。
 
@@ -185,11 +185,11 @@ vLLM v1 的进程拓扑只有两层。API server 进程里跑 FastAPI、分词�
 | 6 | [request_receiver.py:127 drain](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler_components/request_receiver.py#L127) | Scheduler 侧用 sock_recv(zmq.NOBLOCK) 一次抽干；上限 SGLANG_SCHEDULER_MAX_RECV_PER_POLL，-1 不限 |
 | 7 | [scheduler.py:2227 process_input_requests](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler.py#L2227) | handle_generate_request；set_scheduler_recv_time 在 schedule_batch.py:1399 |
 | 8 | [scheduler.py:3540 \_add_request_to_queue](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler.py#L3540) | 进 waiting_queue，写 wait_queue_entry_time；KV 预算够才在后续轮次进 running |
-| 9 | [scheduler.py:2029 event_loop_normal](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler.py#L2029) | ingest → get_next_batch_to_run → run_batch → process_batch_result 四段循环 |
+| 9 | [scheduler.py:2029 event_loop_normal](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler.py#L2029) | 依次执行 ingest、get_next_batch_to_run、run_batch、process_batch_result 四段循环 |
 | 10 | [output_streamer.py:449 accept](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler_components/output_streamer.py#L449) | 首 token/finish/interval 三条发送判定 + 停止串前缀暂留；非流式走 50 token 强制心跳 |
 | 11 | [schedule_batch.py:1795 init_incremental_detokenize](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/schedule_batch.py#L1795) | 首包带 prompt 尾 5 token；后续包只带新增量和 read_offset |
-| 12 | [detokenizer_manager.py:184 event_loop](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/detokenizer_manager.py#L184) | 同步循环：sock_recv 阻塞 → TypeBasedDispatcher 分派 → sock_send 回推 |
-| 13 | [detokenizer_manager.py:310 \_decode_batch_token_id_output](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/detokenizer_manager.py#L310) | 批量双窗解码、提交/暂存判定、pending 扣减；第 194 行 trim_matched_stop |
+| 12 | [detokenizer_manager.py:184 event_loop](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/detokenizer_manager.py#L184) | 同步循环：先 sock_recv 阻塞接收，再由 TypeBasedDispatcher 分派，最后 sock_send 回推 |
+| 13 | [detokenizer_manager.py:310 \_decode_batch_token_id_output](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/detokenizer_manager.py#L310) | 批量双窗解码、提交或暂存判定、pending 扣减；第 194 行 trim_matched_stop |
 | 14 | [tokenizer_manager.py:2465 handle_loop](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/tokenizer_manager.py#L2465) | 收 BatchStrOutput。第 2736 行写唯一的 first_token_time。按 batch_notify_size 分组 set event |
 | 15 | [tokenizer_manager.py:1946 \_stream_one_response](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/tokenizer_manager.py#L1946) | 等事件、加锁排空 out_list，yield 给 HTTP 生成器；finish 后删 ReqState，写 e2e |
 
@@ -292,14 +292,14 @@ step               新到 token     new_text   提交?  发出
 
 ## 5.1 动过的参数
 
-| 参数 / 环境变量 | 默认 | 管什么 | 什么时候动它 |
+| 参数或环境变量 | 默认 | 管什么 | 什么时候动它 |
 |-|-|-|-|
 | --stream-interval | 1 | 流式攒多少个输出 token 推一次 | 高并发下协程/SSE 帧过密时调大；代价是 ITL 成倍涨 |
 | --batch-notify-size | 16 | 主进程一次唤醒多少个请求的协程 | 超大并发事件循环被通知打爆时调大；低延迟场景保持小 |
 | SGLANG_FORCE_STREAM_INTERVAL | 50 | 非流式请求多少 token 强制推一次心跳 | 一般不动；自有客户端做长请求进度展示时可调小 |
 | SGLANG_DETOKENIZER_MAX_STATES | 65536 | 反分词状态表容量 | 遇到 #2812 报错时调大，同时排查 abort 风暴 |
 | --tokenizer-worker-num | 1 | 分词 worker 进程数 | 长 prompt 高 QPS、分词成为 TTFT 第一段瓶颈时加大 |
-| SGLANG_USE_PICKLE_IPC | true | IPC 序列化用 pickle 还是 msgpack | 跨版本/调试需要可读线格式时关；本机部署保持默认 |
+| SGLANG_USE_PICKLE_IPC | true | IPC 序列化用 pickle 还是 msgpack | 跨版本或调试需要可读线格式时关；本机部署保持默认 |
 | SGLANG_REQUEST_STATE_WAIT_TIMEOUT | 4s | 主进程等输出的事件超时 | 只在极慢 GPU + 超大 chunk 可能误杀时调大，不拿它掩盖卡死 |
 | --incremental-streaming-output | false | 回包是否为互不重叠的文本段 | 需要按段消费的下游才开；普通拼接客户端不必开 |
 

@@ -90,7 +90,7 @@ DeepEP 的 --deepep-mode 默认 auto，decode batch 走 low_latency，prefill ba
 
 这两组数不能直接比。DeepSeek 的数来自真实线上流量，上下文更长、缓存命中率很高，LMSYS 的是固定 2000 token 输入的压测。自己的集群差得远时，先比输入长度分布、缓存命中率和 EP 规模，三项对齐之前比单节点 tok/s 没有意义。
 
-2025 年 4 月，DeepSeek 说明了不开源内部推理引擎的原因：这个引擎早期从 vLLM 分叉，之后改动很大，又依赖内部基础设施，团队也没有精力长期维护一个公开项目[[20]](https://github.com/deepseek-ai/open-infra-index/blob/main/OpenSourcing_DeepSeek_Inference_Engine/README.md)。他们选择把可复用的组件和优化贡献给上游开源引擎，并承诺新模型发布时在上游做到首日支持。从结果看，之后 V3.2、V4、V4.1 的 Day 0 支持都在 SGLang 里落地了。
+2025 年 4 月，DeepSeek 说明了不开源内部推理引擎的原因：这个引擎早期从 vLLM 分叉，之后改动很大，又依赖内部基础设施，团队也没有精力长期维护一个公开项目[[20]](https://github.com/deepseek-ai/open-infra-index/blob/main/OpenSourcing_DeepSeek_Inference_Engine/README.md)。他们选择把可复用的组件和优化贡献给上游开源引擎，并承诺新模型发布时在上游做到首日支持。从结果看，之后 V3.2、V4、V4.1 的 Day 0 支持都在 SGLang 里如期完成。
 
 ## 2.4 V3.2：稀疏注意力进了后端
 
@@ -152,7 +152,7 @@ decode 的 Engram，DeepInfer 放主机内存，SGLang 放显存；草稿模型 
 
 这是项目方的自测，社区文章的转述也基于同一组数[[26]](https://dev.to/echakiri/sglang-runs-deepseeks-own-benchmarks-against-deepinfer-and-matches-it-1dfb)。几个百分点的差距落在测法差异能解释的范围里，能确认的结论只有一条：同一套 kernel 之上，两边的单模型引擎性能相当。
 
-## 2.9 vLLM 怎么做
+## 2.9 vLLM 的做法
 
 vLLM 和这条线的关系更早：DeepSeek 内部引擎和 DeepInfer 都从 vLLM 起步。vLLM 同样接入了 DeepSeek 的组件，专家并行文档里有 DeepEP 的两种 all-to-all 后端和 EPLB，PD 分离通过 NixlConnector 等连接器实现，注意力部分也有 FlashMLA 后端[[27]](https://docs.vllm.ai/en/latest/serving/expert_parallel_deployment.html)[[28]](https://docs.vllm.ai/en/latest/serving/data_parallel_deployment.html)[[29]](https://docs.vllm.ai/en/latest/features/disagg_prefill.html)[[30]](https://docs.vllm.ai/en/latest/features/nixl_connector_usage.html)。
 

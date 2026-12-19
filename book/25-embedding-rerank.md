@@ -13,7 +13,7 @@
 1. **embedding 请求 prefill 完就结束**。调度器走 `is_generation` 为假的分支，最后一块 prefill 算完后补一个占位 token 0，请求随即结束。`sglang.bench_serving --backend sglang-embedding` 只报端到端延迟和吞吐，不报 TTFT、TPOT、ITL。
 2. **Qwen3-Embedding 必须加 `--is-embedding`，Qwen3-Reranker 必须不加**。Qwen3-Embedding 的 config.json 写的是 Qwen3ForCausalLM，不加就按生成模型起。Qwen3-Reranker 靠生成模式算 yes 和 no 的概率，加了反而报错，还要配 `--chat-template`。bge 系列是 XLM-R 编码器，引擎自动切 embedding 模式。
 3. **只有 Gemma 系会被自动关掉 radix cache 和分块**。bge 系列是双向注意力，文档命令手动加 `--disable-radix-cache --chunked-prefill-size -1`；Qwen3-Embedding 两样都按默认开着，H100 80 GB 上每块 8192 token。
-4. **不写 KV 省的是显存，不是时间。**`--prefill-only-disable-kv-cache` 跳过 paged KV 的物理分配，但调度器的准入账不变。按 Qwen3-Embedding-0.6B 满速估算，KV 写入只占 HBM 带宽的 1.4%。
+4. **不写 KV 省的是显存，不是时间**。`--prefill-only-disable-kv-cache` 跳过 paged KV 的物理分配，但调度器的准入账不变。按 Qwen3-Embedding-0.6B 满速估算，KV 写入只占 HBM 带宽的 1.4%。
 5. **精排的在线算力是召回的上千倍**。一次查询带 100 篇 512 token 的候选，bi-encoder 在线 28.3 GFLOP，bge-reranker-v2-m3 要 36,050 GFLOP，差 1274 倍。Qwen3-Reranker 的共享前缀最多能省 7,920 个 token，但要去掉文档命令里的 `--disable-radix-cache`。
 6. **截维要先在 config 里声明**。请求带 `dimensions` 时，模型 config 里没有 `is_matryoshka` 或 `matryoshka_dimensions` 就直接拒绝。Qwen3-Embedding 的 config.json 两个都没有，起服时要加 `--json-model-override-args '{"is_matryoshka": true}'`。这是给引擎的声明，引擎不会验证模型是否真的训练过 MRL。
 
@@ -25,7 +25,7 @@
 
 embedding 请求和生成请求走同一个调度器。处理 prefill 结果时，`process_batch_result_prefill` 先看 `is_generation`（`srt/managers/scheduler_components/batch_result_processor.py:266`），embedding 和 reward 模型走 else 分支：把池化结果写进 `req.embedding`，如果这个请求的分块都算完了，就追加一个占位 token 0，调用 `update_finish_state` 把它标成结束（`:487`，注释是 “Dummy output token for embedding models”）。还有分块没算完的请求只把计数减一，下一步接着算。
 
-结束时调用 `release_kv_cache(req, tree_cache, checkpoint=True)`：KV 不是直接释放，而是插进 radix 树。开着 radix cache 时，后来的请求能复用这段前缀；关着时，这一步就是普通的释放。
+结束时调用 `release_kv_cache(req, tree_cache, checkpoint=True)`，把 KV 插进 radix 树。开着 radix cache 时，后来的请求能复用这段前缀；关着时，这一步退回为普通释放。
 
 ## 1.2 接口和压测
 
@@ -39,7 +39,7 @@ embedding 模式暴露 `/v1/embeddings`（OpenAI 兼容）和 `/encode`，分类
 
 ![只有编码器结构会被自动认成 embedding，其余要手写](assets/25-embedding-rerank/fig-02.svg)
 
-## 2.1 引擎怎么判断是不是生成模型
+## 2.1 引擎对生成模型的判定规则
 
 `is_generation_model`（`srt/configs/model_config.py:2378`）先看 `--is-embedding`，再查一份非生成架构的名单：XLMRobertaModel 和 XLMRobertaForSequenceClassification 都在名单上（`:2398`），所以 bge-m3 和 bge-reranker-v2-m3 自动按 embedding 模式起，日志里会打 “Embedding architecture detected: enabling embedding mode automatically.”（`srt/arg_groups/model_hook.py:841`）。Qwen3ForCausalLM 不在名单上，Qwen3-Embedding 不加 `--is-embedding` 就按生成模型起，调 `/v1/embeddings` 时返回 400。SGLang 文档的说法是 “Decoder-style embedding models require `--is-embedding`”（`docs/docs/supported-models/embedding_models.mdx:8`）。
 
@@ -56,7 +56,7 @@ embedding 模式暴露 `/v1/embeddings`（OpenAI 兼容）和 `/encode`，分类
 
 矩阵乘参数按 config.json 逐项累加，只算注意力投影和 MLP，不含词表 embedding。bge-reranker-v2-m3 的架构已经在自动识别的名单上，文档命令里的 `--is-embedding` 是冗余的，照抄不会出错。
 
-## 2.3 Qwen3-Reranker 为什么不能加 --is-embedding
+## 2.3 Qwen3-Reranker 禁加 --is-embedding 的原因
 
 SGLang 没有像 vLLM 那样把 Qwen3-Reranker 改成分类头，而是保留生成模型，靠打分接口取下一个 token 的概率。`/v1/rerank` 收到请求后先认后端：模板里出现 `answer can only be "yes" or "no"` 这类文字，就走 decoder 打分（`srt/entrypoints/openai/serving_rerank.py:57`、`:88`）。decoder 打分路径先检查服务是不是生成模式，不是就直接报错，提示 “Please relaunch without --is-embedding”（`:365`）；然后对每个 (query, 文档) 渲染模板，调用 `score_prompts` 只取 yes 和 no 两个 token 的概率（`:381`），分数是 P(yes) / (P(yes) + P(no))（`:114`）。
 
@@ -147,7 +147,7 @@ SGLang 文档给 Qwen3-Reranker 的命令带 `--disable-radix-cache`，这时一
 
 1000 万个 fp32 向量的原始存储：Qwen3-Embedding-8B 输出 4096 维，163.8 GB；0.6B 和 bge-m3 输出 1024 维，41.0 GB；截到 512 维是 20.5 GB，256 维 10.2 GB，128 维 5.1 GB。这还没算 HNSW 之类的索引结构。截维的前提是模型训练时用过 Matryoshka 表示学习（MRL），前几维已经携带主要信息；没训练过的模型截维后召回会明显变差。
 
-## 6.2 SGLang 怎么处理 dimensions
+## 6.2 SGLang 对 dimensions 的校验与裁剪
 
 请求带 `dimensions` 时，tokenizer_manager 依次检查（`srt/managers/tokenizer_manager.py:1485`）：模型是否声明支持 Matryoshka，没有就拒绝，错误信息是 “does not support matryoshka representation, changing output dimensions will lead to poor results”；取值是否大于 0；config 里有 `matryoshka_dimensions` 时是否在列表里；是否超过 hidden_size。是否声明看 config 里的 `matryoshka_dimensions` 或 `is_matryoshka`（`srt/configs/model_config.py:919`）。通过之后，池化结果先截取前 `dimensions` 维，再做 L2 归一化（`srt/layers/pooler.py:258`），截出来的向量仍是单位长度，可以直接算余弦相似度。
 
@@ -226,12 +226,6 @@ bash serve_pool.sh bench_rr 100
 5. serve_pool.sh 的命令按 8fabf5e 的源码和文档写成，没有在 GPU 上跑过；SGLang 版本变化后参数名可能变。
 6. Qwen3-Reranker 在最后一个位置是否真的算整张 lm_head 没有逐行核实；0.31 GFLOP 每对是按整张算的上限。
 7. 模型结构取自 Hugging Face main 分支的 config.json，2026 年 11 月 19 日读取。
-
-# 修订记录
-
-| 版本 | 日期 | 变更 |
-|-|-|-|
-| v1 | 2026-11-20 | 首版。源码基线 sglang 8fabf5e、vllm 0d6f92a；账本由 sim_pool.py 生成，16 个单测通过；GPU 实验未跑。 |
 
 # 参考文献
 

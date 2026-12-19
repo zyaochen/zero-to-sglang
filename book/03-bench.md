@@ -22,7 +22,7 @@
 
 **📎 与系列其他文档的分工**：本篇只讲 SGLang 服务层面的指标和压测方法：TTFT、ITL、吞吐怎么定义，负载怎么设计，报告怎么写才能复现。调度器每一轮怎么挑请求留给 [SGL-05｜原理｜调度器：waiting、running 与 KV 预算](./05-scheduler.md)，chunk 大小对 TTFT 和 ITL 的权衡留给 [SGL-06｜原理｜Chunked prefill：切块大小、mixed chunk 与 TTFT / ITL 的取舍](./06-chunked-prefill.md)，生产面板和 kernel 级 profile 留给 [SGL-18｜实战｜可观测与 profiling：从指标到 kernel](./18-observability.md)。
 
-# 第 1 章 问题：压测报告里的数到底说明什么
+# 第 1 章 问题：压测报告指标的真实含义
 
 [SGL-02｜上手｜推理账本：显存、KV 与 Roofline](./02-ledger.md) 算出了单步的下限：Qwen3-8B 单卡 decode 一步几毫秒，prefill 一个 8192 的 chunk 两百多毫秒。可上线前真正要回答的是服务层面的问题：
 
@@ -178,7 +178,7 @@ Decode batch, #running-req: 50, #token: 52480, token usage: 0.14, cuda graph: Tr
 
 压测时盯三个字段。#queue-req 持续为 0 说明没有排队，延迟的大头在 prefill 和 decode；它开始单调上涨，说明已经过了拐点，再加负载只会推高 TTFT。gen throughput 是最近一个日志周期内的 decode 吞吐，和压测报告的输出吞吐对得上说明客户端没有成为瓶颈。token usage 接近 1 时 KV 池满了，新请求进不来，会表现为 #queue-req 上涨而 #running-req 不涨，这时就回到 SGL-02 的账本看容量。
 
-## 2.10 vLLM 怎么做
+## 2.10 vLLM 的做法
 
 vLLM 的压测入口是 vllm bench serve。它和 SGLang 的 sglang.benchmark.serving 一样支持 --request-rate、--max-concurrency 和 --goodput；--goodput 按 KEY:VALUE 给 SLO，键是 ttft、tpot、e2el，单位毫秒[[15]](https://docs.vllm.ai/en/latest/cli/bench/serve.html)。
 

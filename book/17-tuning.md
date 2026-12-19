@@ -14,7 +14,7 @@
 >
 > **读完这一篇**：拿到一段日志，能读出显存余量、KV 用量、准入和 decode 图的状况，给出带理由的参数改动。能说清 mem_fraction_static 的自动值、输出预留公式、max_running_requests 的默认值和 chunk 的双重影响。记住 bench_serving 默认 ignore_eos，不拿它测准入参数。
 >
-> **代码**：[zero-to-sglang/17-tuning](../17-tuning)。parse_log.py 解析服务日志的全部字段，按 24 种诊断码给出建议参数。tune_sim.py 调参前先算账，覆盖默认值、frac 换 KV、准入方向、chunk 时间线和掉回 eager 的代价。另有调参记录模板、两份夹具日志和 83 个测试用例。只用标准库，行号按主干 8fabf5e 核对。
+> **代码**：[zero-to-sglang/17-tuning](../17-tuning)。parse_log.py 解析服务日志的全部字段，按 24 种诊断码给出建议参数。tune_sim.py 调参前先算账，覆盖默认值、frac 换 KV、准入方向、chunk 时间线和掉回 eager 的代价。另有调参记录模板、两份样例日志和 83 个测试用例。只用标准库，行号按主干 8fabf5e 核对。
 
 # 导读：结论先行
 
@@ -188,7 +188,7 @@ batch 的 bs 落在两个桶之间就补齐到上面那个桶，超过上限就�
 
 torch.compile 是另一个方向的选项：--enable-torch-compile 对小模型、小 batch 有效，只编到 --torch-compile-max-bs，默认 32[（fields/exec\_.py:701）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/exec_.py#L701)，大 batch 的吞吐场景基本用不上。
 
-## 2.7 lpm 为什么常常不生效
+## 2.7 lpm 退回 FCFS 的条件
 
 --schedule-policy 默认 fcfs[（fields/schedule.py:86）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/schedule.py#L86)。设成 lpm（最长前缀优先）时，调度器每轮按前缀命中长度给等待队列排序，让共享前缀的请求挨着进 batch，减少 radix cache 被冲掉的机会[[7]](https://arxiv.org/abs/2312.07104)。可 \_determine_active_policy 里有一个阈值[（schedule_policy.py:314）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/schedule_policy.py#L314)：队列超过 128 条（WAITING_QUEUE_PREFIX_MATCH_MAX，:137），LPM 和 HRRN 都退回 FCFS，源码注释写的理由是前缀匹配和排序太贵。
 
@@ -206,7 +206,7 @@ Prefill batch 行多出 #new-seq、#new-token、#cached-token 和 #pending-token
 
 日志适合调参时逐行看，指标适合上线后做面板和告警[[10]](https://docs.sglang.io/docs/advanced_features/observability)。两者采样的时机相同，都按 decode_log_interval，40 步在 bs 300 时大约一秒一次，足够看稳态；看瞬时抖动要把间隔调小，代价是日志量。
 
-## 2.9 vLLM 怎么做
+## 2.9 vLLM 的做法
 
 从 SGLang 切到 vLLM，或者在两边做公平对比，第一步是把参数对上。mem_fraction_static 对应 gpu_memory_utilization，但口径不同，mem_fraction_static 管静态占用，gpu_memory_utilization 管整实例。max_running_requests 对应 max_num_seqs。
 
@@ -256,7 +256,7 @@ vLLM 近来加了 --performance-mode，取 balanced、interactivity 或 throughp
 
 配套目录有两个脚本。parse_log.py 读服务日志，tune_sim.py 在改参数之前算账。parse_log 的解析规则按 8fabf5e 的日志格式写：启动行、server_args 字典、decode 图的 bs 列表、Prefill 和 Decode batch 的全部字段、retract、OOM、reduced 和 Capping 警告，诊断阈值来自官方调参文档[[1]](https://docs.sglang.io/docs/advanced_features/hyperparameter_tuning)和源码里的常量。
 
-tune_sim 里从源码移植的是显存分档和预留公式、resolve_max_num_reqs、req_to_token 的尺寸、图的 bs 列表和显存，准入那部分复用 [SGL-05｜原理｜调度器：waiting、running 与 KV 预算](./05-scheduler.md) 的调度器模拟，chunk 和图的时间线复用 [SGL-06｜原理｜Chunked prefill：切块大小、mixed chunk 与 TTFT / ITL 的取舍](./06-chunked-prefill.md) 和 [SGL-09｜原理｜Overlap 调度与 CUDA Graph：把 CPU 开销藏到 GPU 后面](./09-overlap-cudagraph.md)；估算的是一步前向和 kernel 发射的时间，4.7 节讲怎么换成真机的数。两份夹具日志 sample_before.log 和 sample_after.log 按 8fabf5e 的格式构造，数值来自开头那次调参。
+tune_sim 里从源码移植的是显存分档和预留公式、resolve_max_num_reqs、req_to_token 的尺寸、图的 bs 列表和显存，准入那部分复用 [SGL-05｜原理｜调度器：waiting、running 与 KV 预算](./05-scheduler.md) 的调度器模拟，chunk 和图的时间线复用 [SGL-06｜原理｜Chunked prefill：切块大小、mixed chunk 与 TTFT / ITL 的取舍](./06-chunked-prefill.md) 和 [SGL-09｜原理｜Overlap 调度与 CUDA Graph：把 CPU 开销藏到 GPU 后面](./09-overlap-cudagraph.md)；估算的是一步前向和 kernel 发射的时间，4.7 节讲怎么换成真机的数。两份样例日志 sample_before.log 和 sample_after.log 按 8fabf5e 的格式构造，数值来自开头那次调参。
 
 ## 4.1 读一段调参前的日志
 
@@ -347,7 +347,7 @@ python3 tune_sim.py --scenario frac
   和这里同一个口径；差出来的部分是 NCCL buffer、cuBLAS workspace 这类本模型没算的东西
 ```
 
-每一行的 KV 池字节按 [SGL-02｜上手｜推理账本：显存、KV 与 Roofline](./02-ledger.md) 的账本算，预计 avail 用的是和启动行相同的口径：slack 减去图的预留。自动值那一行预计 12.48 GB，夹具日志里是 12.26 GB，差的 0.2 GB 来自图的实际占用比预留多出的部分和 cuBLAS workspace 这类模型没算的东西。
+每一行的 KV 池字节按 [SGL-02｜上手｜推理账本：显存、KV 与 Roofline](./02-ledger.md) 的账本算，预计 avail 用的是和启动行相同的口径：slack 减去图的预留。自动值那一行预计 12.48 GB，样例日志里是 12.26 GB，差的 0.2 GB 来自图的实际占用比预留多出的部分和 cuBLAS workspace 这类模型没算的东西。
 
 表里 0.89 到 0.92 落在 5 到 8 GB，sample_after.log 用了 0.89，日志里 7.27 GB，max_total_num_tokens 从 365,312 涨到 399,744，多 9.4%，和这张表的 +9.4% 对得上。要换模型或换卡，在 common/specs.py 里加一行，再传参数跑这个场景。
 

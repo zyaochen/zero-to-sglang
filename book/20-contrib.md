@@ -62,7 +62,7 @@
 | PR | 改了什么 | 结果 |
 |-|-|-|
 | #39627 Rust TreeCore 默认化[[4]](https://github.com/sgl-project/sglang/pull/39627) | 前缀树的插入、分裂、驱逐、HiCache 回写和锁统一到 Rust 实现。Full、SWA、Mamba 共享一套树和回收接口。不支持的配置回退 Python | 531 个 CPU 测试和 43 个子测试通过，36 个 Python 与 Rust 回写场景结果一致 |
-| #37628、#40491、#40492 融合草稿 KV[[5]](https://github.com/sgl-project/sglang/pull/37628)[[6]](https://github.com/sgl-project/sglang/pull/40491)[[7]](https://github.com/sgl-project/sglang/pull/40492) | 草稿 KV 嵌进目标模型的槽位；一个槽位同时寻址目标和草稿，读写经过虚拟号到物理号的翻译 | 支持 EAGLE、EAGLE3、DFlash、DSpark；Kimi-Linear 一组配置每 rank 127.8 → 90.8 GiB |
+| #37628、#40491、#40492 融合草稿 KV[[5]](https://github.com/sgl-project/sglang/pull/37628)[[6]](https://github.com/sgl-project/sglang/pull/40491)[[7]](https://github.com/sgl-project/sglang/pull/40492) | 草稿 KV 嵌进目标模型的槽位；一个槽位同时寻址目标和草稿，读写经过虚拟号到物理号的翻译 | 支持 EAGLE、EAGLE3、DFlash、DSpark；Kimi-Linear 一组配置每 rank 从 127.8 降到 90.8 GiB |
 | #43868、#43870 预取流水线[[8]](https://github.com/sgl-project/sglang/pull/43868)[[9]](https://github.com/sgl-project/sglang/pull/43870) | 预取、staging、H2D 拷贝、前缀插入和锁释放拆成流水线上的独立操作；新增按块组命中 | 侧池可以整组命中；FULL 驱逐能一直走到分配目标 |
 | #41769 跳过空的 index-K[[10]](https://github.com/sgl-project/sglang/pull/41769) | DSA 传输先按 PP 层对齐，再跳过不读取自己 index-K 的层 | GLM-5.2 Prefill KV 容量 +11.6%，Decode +13.7%，该测试吞吐基本不变 |
 | #39108 网关分层位图[[11]](https://github.com/sgl-project/sglang/pull/39108) | 网关的缓存感知树为每个 worker 记 GPU、主机、磁盘、外部四层归属 | device 层驱逐不再抹掉主机层归属 |
@@ -148,7 +148,7 @@ PD 分离把 Prefill 和 Decode 放到两组卡上，第一代的问题是怎么
 | PR | 改了什么 | 结果 |
 |-|-|-|
 | #37771 HiSparse + 投机[[18]](https://github.com/sgl-project/sglang/pull/37771) | 多步的 gather 与 commit 换页接入 HiSparse；一次处理多步缺页、scratch 和已接受 token 的提交 | EAGLE/MTP + HiSparse 端到端可用；GSM8K 97.50% 对 96.00%，GPQA-Diamond 90.91% 对 91.92% |
-| #43735 DCP + MTP[[19]](https://github.com/sgl-project/sglang/pull/43735) | 目标 KV 按位置条带化，index-K 复制。每个 rank 做局部 top-k，再按 LSE 合并。MTP 池按 DCP 复制 | GLM-5.3、8×B300：DCP2+MTP 1041 → 1876 gen tok/s，DCP8+MTP 838 → 1784 |
+| #43735 DCP + MTP[[19]](https://github.com/sgl-project/sglang/pull/43735) | 目标 KV 按位置条带化，index-K 复制。每个 rank 做局部 top-k，再按 LSE 合并。MTP 池按 DCP 复制 | GLM-5.3、8×B300：DCP2+MTP 从 1041 提到 1876 gen tok/s，DCP8+MTP 从 838 提到 1784 |
 | #43029 Mamba 状态回滚[[20]](https://github.com/sgl-project/sglang/pull/43029) | 用已提交长度重算验证窗口，处理语法保留 token 和非草稿 token 的边界 | 修复跨区间时错误的 Mamba 状态恢复；新增 165 行边界测试 |
 
 HiSparse 那项改动的分量在于生命周期。验证前的 scratch、多步的页映射、接受后的缓存提交、主机备份和请求清理，原先散在几处，现在放进同一条生命周期里管。DCP + MTP 要保证每个 rank 只看自己那一段 KV 做局部 top-k，最后通过 LSE 合并仍能得到全局注意力的结果。吞吐提升很明显，可 AIME26 pass@1 因采样和截断有波动，不能只看吞吐。PR 同时写明 HiCache、PD、树形草稿等组合仍会拒绝启动。
@@ -166,8 +166,8 @@ HiSparse 那项改动的分量在于生命周期。验证前的 scratch、多步
 | PR | 改了什么 | 结果 |
 |-|-|-|
 | #41251[[21]](https://github.com/sgl-project/sglang/pull/41251) | DeepSeek-V4.1 在 Hopper 上调优 group32 GEMM，复用精确的 BF16 权重展开，用实时的分页索引长度，融合 mask、sort 和槽位映射 | 8×H200 每卡输出吞吐 2.1 到 2.3 倍 |
-| #42175[[22]](https://github.com/sgl-project/sglang/pull/42175) | Qwen3.8-Flash-Next 让 HC gate 与 block 计算重叠，融合 norm，推迟 MoE finalize，换用更小的 GDN value tile | 4×B200、并发 1：242.4 → 271.0 tok/s，decode 图里的 kernel 数 1432 → 1241 |
-| #42489[[23]](https://github.com/sgl-project/sglang/pull/42489) | GLM-5.3-Flash DFlash 复用 CPU 侧的 seq_len，一次构建池化页表，调优 KDA 递推和 gated norm 的启动 | 8×B300 decode 1091.9 → 1199.7 tok/s |
+| #42175[[22]](https://github.com/sgl-project/sglang/pull/42175) | Qwen3.8-Flash-Next 让 HC gate 与 block 计算重叠，融合 norm，推迟 MoE finalize，换用更小的 GDN value tile | 4×B200、并发 1：从 242.4 提到 271.0 tok/s，decode 图里的 kernel 数从 1432 降到 1241 |
+| #42489[[23]](https://github.com/sgl-project/sglang/pull/42489) | GLM-5.3-Flash DFlash 复用 CPU 侧的 seq_len，一次构建池化页表，调优 KDA 递推和 gated norm 的启动 | 8×B300 decode 从 1091.9 提到 1199.7 tok/s |
 | #41886[[24]](https://github.com/sgl-project/sglang/pull/41886) | MiMo 在 SM100、SM103 上默认改用 FA4，保留显式指定后端的覆盖 | DFlash decode 1.85 倍，普通 decode +9%，TTFT −34.8% |
 
 这几个 PR 的深度差别很大。#41886 只加了五行默认选择，让 MiMo 避开不合适的 Triton 回退路径；#42175 则深入到层边界，把 HC、共享 gate、MoE finalize 和 GDN tile 重新编排。提升来自不同层级，用一句 kernel 优化概括会丢掉最重要的信息。四组结果的模型、卡数和并行配置都不同，不能横向相加。
@@ -176,7 +176,7 @@ HiSparse 那项改动的分量在于生命周期。验证前的 scratch、多步
 
 #41251 在 Hopper 上缓存了派生权重，模型加载后每卡显存从 72.71 GB 涨到 75.43 GB，max_total_num_tokens 从 16,012,800 降到 14,223,104，少了约 11.2%；在线更新权重时还要关掉这些派生缓存。#42175 的 MoE 专用路径只在 hidden 2560、512 个专家取 top-10、BF16、SM10x、TP4/EP1，并且没有 LoRA、投机解码和双 batch 重叠时才启用。快 2.3 倍的代价是 KV 容量和适用范围。
 
-### NVFP4 KV：容量收益最大，Prefill 不一定更快
+### NVFP4 KV：容量收益最大，Prefill 往往略慢
 
 #36340 为 SM100、SM103 增加了原生 packed NVFP4 KV[[25]](https://github.com/sgl-project/sglang/pull/36340)。K/V 保持按槽位排列，注意力 kernel 通过跨步视图直接读取；K 的 scale 按 token 线性排列，V 的 scale 用四个 token 交织的布局，decode 在注意力 kernel 内部反量化，省掉一次单独的整块反量化读写。用 --kv-cache-dtype nvfp4 打开（[model.py:197](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/model.py#L197)），原生布局要求 page_size 能被 4 整除（[nvfp4_kv_cache.py:157](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/quantization/nvfp4_kv_cache.py#L157)）。
 
@@ -220,7 +220,7 @@ CUDA Graph 一直是 decode 的常规优化，这个月开始覆盖更复杂的 
 
 | PR | 改了什么 | 结果 |
 |-|-|-|
-| #40453[[37]](https://github.com/sgl-project/sglang/pull/40453) | InstantTensor 加载器：safe_open 流式迭代，接入进程组，I/O 参数可调 | 50 GB/s 存储下 Qwen3-30B 57.4 → 1.77 秒，DeepSeek-R1 160 → 15.3 秒 |
+| #40453[[37]](https://github.com/sgl-project/sglang/pull/40453) | InstantTensor 加载器：safe_open 流式迭代，接入进程组，I/O 参数可调 | 50 GB/s 存储下 Qwen3-30B 从 57.4 降到 1.77 秒，DeepSeek-R1 从 160 降到 15.3 秒 |
 | #41766[[38]](https://github.com/sgl-project/sglang/pull/41766) | protobuf 直接映射到共享的前端请求，事件流再转回 protobuf | Rust 原生 gRPC 的 Text/Generate 可用，流式、取消和错误码语义保留 |
 | #38965[[39]](https://github.com/sgl-project/sglang/pull/38965) | 多位置池化：候选只做一次 Prefill，每个锚点读分类头 | Qwen3-8B、16 个候选：MIS p95 20.6 ms，Generate 54.1 ms，SIS 53.1 ms |
 | #42316[[40]](https://github.com/sgl-project/sglang/pull/42316) | /v1/messages 入口转内部 chat 请求，回复和 SSE 转成 Anthropic 格式 | Anthropic SDK 和 Claude Code 可直接接入，支持图片、工具、thinking 和流式 |
@@ -256,7 +256,7 @@ Diffusion 是发行说明里条目最多的一类。新增模型之外，更有�
 
 社区 LoRA 和 GGUF 暴露的是同一类问题。#42174 发现热门 Qwen-Image 2.1 LoRA 里融合的 gate_up 参数被静默丢弃，实际只覆盖 160/224 个层；diffusers 把 lora_alpha 存在 metadata 里，此前被当成 rank 的默认值，导致只以一半强度生效[[50]](https://github.com/sgl-project/sglang/pull/42174)。
 
-#39523 把 ComfyUI 折叠后的 patch embedding 形状恢复成原生 Conv3D 期望的形状，与原 BF16 checkpoint 的输出误差为 0[[51]](https://github.com/sgl-project/sglang/pull/39523)。最终 Qwen-Image 2.1 与原生 ComfyUI 的 latent 余弦相似度为 0.997 到 0.998，MiniMax-H3 为 0.982。支持一个新模型，要把命名、布局、采样网格、mask 顺序和注意力元数据逐项对齐，接口能加载文件不代表生成结果正确。
+#39523 把 ComfyUI 折叠后的 patch embedding 形状恢复成原生 Conv3D 期望的形状，与原 BF16 checkpoint 的输出误差为 0[[51]](https://github.com/sgl-project/sglang/pull/39523)。最终 Qwen-Image 2.1 与原生 ComfyUI 的 latent 余弦相似度为 0.997 到 0.998，MiniMax-H3 为 0.982。支持一个新模型，要把命名、布局、采样网格、mask 顺序和注意力元数据逐项对齐，接口能加载文件只说明格式兼容，生成结果是否正确仍需核对。
 
 ![不碰模型前向的改动，省下的是显存、冷启动和丢掉的请求](assets/20-contrib/fig-07.svg)
 
@@ -274,7 +274,7 @@ Diffusion 是发行说明里条目最多的一类。新增模型之外，更有�
 | 周末提交 | 687 | 424 | 按北京时间的星期几计 |
 | 标题带修复标记 | 522，占 19.4% | 833，占 33.8% | [Fix]、[Bugfix] 等前缀，或以 fix 开头 |
 
-规模接近，结构差得很远。vLLM 的作者多出一半以上，前十名只贡献两成提交。SGLang 前十名贡献四成，核心维护者更集中，另有 151 个提交来自合并和发版机器人。修复比例 vLLM 高出十几个百分点，其中一部分来自标题习惯：vLLM 2,468 个提交里 2,426 个带分类前缀，修复几乎都标 [Bugfix]。剩下的差距要放到主题里看，vLLM 的修复集中在 KV Offload、投机解码和 MRV2 迁移，正好是它这个月新功能落地最密的地方。
+规模接近，结构差得很远。vLLM 的作者多出一半以上，前十名只贡献两成提交。SGLang 前十名贡献四成，核心维护者更集中，另有 151 个提交来自合并和发版机器人。修复比例 vLLM 高出十几个百分点，其中一部分来自标题习惯：vLLM 2,468 个提交里 2,426 个带分类前缀，修复几乎都标 [Bugfix]。剩下的差距要放到主题里看，vLLM 的修复集中在 KV Offload、投机解码和 MRV2 迁移，正好是它这个月新功能合入最密的地方。
 
 ![同样 42 天，两边的提交落在不同地方](assets/20-contrib/fig-08.svg)
 
@@ -339,9 +339,9 @@ Rust 前端两边都在做，取舍一致。vLLM 的 Rust 前端拒绝那些会�
 1. **PD 配比要随流量调，或者 Diffusion 和 LLM 要同栈部署**：SGLang 这 42 天的投入更集中。
 2. **异步 RL、训推同卡、引擎重启频繁**：vLLM 的权重版本区间、sleep 释放和 Fast Start 更贴近需求。
 3. **要在 Ampere 或 Hopper 上用 NVFP4 KV 换容量**：vLLM 这个月在这些卡上补了 FlashInfer 和 fa2 路径，SGLang 的投入集中在 Blackwell 原生路径。精度都要在自己的评测集上验。
-4. **两边互相迁移**：先核对草稿 KV 的显存账、PD 失败时的行为和权重更新接口，同名参数不代表同样语义。
+4. **两边互相迁移**：先核对草稿 KV 的显存账、PD 失败时的行为和权重更新接口，同名参数在两边可能对应不同语义。
 
-两个项目在同一组问题上收敛，分歧落在默认值和失败语义上。SGLang 把能力做进调度器，用启动检查拒绝不安全的组合。vLLM 把能力放进插件和常驻进程，用租期、心跳和重算兜底，同时花了一个多月换执行器。42 天的提交只反映这段时间的投入方向，看不出能力总量，选型仍要回到自己的负载上压测。
+两个项目在同一组问题上收敛，分歧落在默认值和失败语义上。SGLang 把能力做进调度器，用启动检查拒绝不安全的组合。vLLM 把能力放进插件和常驻进程，用租期、心跳和失败重算处理异常，同时花了一个多月换执行器。42 天的提交只反映这段时间的投入方向，看不出能力总量，选型仍要回到自己的负载上压测。
 
 # 第 3 章 源码：从开关追到判定逻辑
 

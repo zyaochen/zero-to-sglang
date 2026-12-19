@@ -12,7 +12,7 @@
 
 1. **同一张 80 GB 卡，KV 池能差 10 倍**。Qwen3-8B 单卡有 50 GiB 的 KV 池，gpt-oss-120b 单卡只剩 4.9 GiB，连一条 131K 的满长请求都放不下。差别全在权重占了多少，以及每个 token 的 KV 有多大。
 2. **每 token 的 KV 字节由注意力结构决定，差距可达 40 倍**。Llama-3.1-70B 如果用 MHA 是每 token 2.5 MB，GQA 压到 320 KB；DeepSeek-V3 的 MLA 只存 576 维 latent，每 token 68.6 KB[[1]](https://arxiv.org/abs/2305.13245)[[2]](https://arxiv.org/abs/2405.04434)。选模型的时候就已经决定了池子能装多少。
-3. **TP 加卡不一定省 KV**。KV 头按 TP 切分，切到每卡 1 个头就切不动了，再加卡只是重复存。Qwen3-235B 只有 4 个 KV 头，TP4 和 TP8 每卡每 token 都是 47 KB。MLA 更彻底，每张卡都存完整一份 latent。
+3. **TP 加卡存在 KV 切分上限**。KV 头按 TP 切分，切到每卡 1 个头就切不动了，再加卡只是重复存。Qwen3-235B 只有 4 个 KV 头，TP4 和 TP8 每卡每 token 都是 47 KB。MLA 更彻底，每张卡都存完整一份 latent。
 4. **decode 在任何 batch 下都受带宽限制**。权重可以被 batch 摊薄，KV 不行，每个请求读自己的上下文。Qwen3-8B 在 4096 上下文下，算术强度的上限约 29 FLOP/B，离 H100 的拐点 295 差一个数量级[[3]](https://dl.acm.org/doi/10.1145/1498765.1498785)[[4]](https://arxiv.org/abs/2211.05102)。所以想提高 decode 吞吐，只能减少每 token 要读的字节，或者让更多请求共享读到的字节。
 5. **MoE 的小 batch decode 对 batch 特别敏感**。batch 从 1 涨到 8，Qwen3-235B 每层要读的专家从 8 个涨到 52 个，单步下限从 0.86 ms 涨到 4.16 ms。稠密模型同样的变化只多读一点 KV。
 
@@ -158,7 +158,7 @@ decode 看 MBU，因为它受带宽限制；prefill 看 MFU，因为它受算力
 
 这套算法只计 HBM 读写和矩阵乘，不计 kernel launch、TP 通信、采样和调度。它是一个刻意简化的模型，好处是能在启动之前算出来，并且给出一个可以对比的标尺。完整的端到端延迟分析和压测方法在 [SGL-03｜上手｜指标与压测：TTFT、TPOT、ITL 与 goodput](./03-bench.md)，kernel 级的 profile 在 [SGL-18｜实战｜可观测与 profiling：从指标到 kernel](./18-observability.md)。
 
-## 2.8 vLLM 怎么做
+## 2.8 vLLM 的做法
 
 账本的物理部分两边一样：权重、KV、激活三项加起来不能超过显存，decode 受带宽限制，prefill 受算力限制，Roofline 的拐点由硬件决定，与框架无关。差别在 KV 那一项怎么记账。vLLM 的 Hybrid KV Cache Manager 把全注意力层和滑窗层分成若干组，每组层数相同，所有组共用一个块池、一个块大小，层数凑不齐的组用空位补齐[[18]](https://docs.vllm.ai/en/latest/design/hybrid_kv_cache_manager.html)。SGLang 对滑窗模型开两个池，全注意力池和 SWA 池按 swa_full_tokens_ratio 分显存。
 
@@ -193,7 +193,7 @@ decode 看 MBU，因为它受带宽限制；prefill 看 MFU，因为它受算力
 
 几处值得多看一眼的细节：
 
-- ρ 的回落值写在字段定义里，不同模型可以覆盖。[deepseek_v4.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/model_overrides/deepseek_v4.py#L48) 和 inkling 设成 0.1，[overrides.py:355](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/overrides.py#L355) 在 Step3p5 开 HiCache 时设成 1.0。日志里的 ρ 不一定是 0.8，要看启动参数打印。
+- ρ 的回落值写在字段定义里，不同模型可以覆盖。[deepseek_v4.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/model_overrides/deepseek_v4.py#L48) 和 inkling 设成 0.1，[overrides.py:355](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/overrides.py#L355) 在 Step3p5 开 HiCache 时设成 1.0。日志里的 ρ 可能偏离 0.8，以启动参数打印的实际值为准。
 - [gpt_oss.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/model_overrides/gpt_oss.py) 在 Hopper 上默认把注意力后端设为 fa3，MXFP4 权重时把 dtype 强制为 bfloat16。所以 gpt-oss 的 KV 默认是 BF16，账本里按 2 字节算。
 - 运行期日志里有 swa token usage 一项，定义在 [pool_stats_observer.py:109](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler_components/pool_stats_observer.py#L109)。整体 token usage 取全注意力池和滑窗池两者的较大值，所以滑窗池开小了也会让 token usage 先顶到 1。
 
@@ -296,7 +296,7 @@ python -m sglang.benchmark.one_batch --model-path Qwen/Qwen3-8B \
 python3 sim_roofline.py --model qwen3-8b --gpu h100-sxm --jsonl result.jsonl
 ```
 
-手边没卡，可以先用仓库里的夹具 [sample_one_batch.jsonl](../02-ledger/sample_one_batch.jsonl) 看算法。夹具的数值是按量级推算的，不是实机录制：
+手边没卡，可以先用仓库里的测试数据 [sample_one_batch.jsonl](../02-ledger/sample_one_batch.jsonl) 看算法。这份测试数据的数值是按量级推算的，不是实机录制：
 
 ```text
  batch     in   out  decode ms    下限 ms    MBU  prefill s    MFU

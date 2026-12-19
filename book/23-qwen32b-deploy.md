@@ -102,7 +102,7 @@ H100 BF16 单卡那两行说明，80 GB 的卡装下 65 GB 的权重以后，KV 
 
 这张表能拿公开数据对上两处。Spheron 用 vLLM 测过，4090 装得下约 20 GB 的 Qwen3-32B AWQ 权重，默认上下文下 OOM，要把 --max-model-len 压到 2048 才起得来[[7]](https://www.spheron.network/blog/rtx-5090-vs-rtx-4090/)，和表里 4090 单卡 −1.7 GiB 的结论同向。Spheron 的 Qwen3 部署指南说 H100 上 FP8 权重约 32 GB，KV 还剩约 34 GB[[8]](https://www.spheron.network/blog/deploy-qwen3-gpu-cloud/)，表里 H100 FP8 单卡的 KV 预算是 33.5 GiB，约 36 GB，两边差在 SGLang 和 vLLM 预留的口径不同（见 2.4 节）。两处都只能核对量级，最终数字还是看启动日志。
 
-## 2.4 vLLM 怎么做
+## 2.4 vLLM 的做法
 
 vLLM 的思路不同：--gpu-memory-utilization 默认 0.9，启动时实际跑一次最大 batch 的前向，量出激活峰值，剩下的全给 KV[[9]](https://docs.vllm.ai/en/latest/configuration/engine_args.html)。CUDA Graph 抓图发生在 KV 分配之后，能用的只有 0.9 之外那一成余量，小卡上容易在这一步 OOM，这时候加 --enforce-eager 关掉 CUDA Graph，或者调小 --max-num-seqs。Qwen 的 vLLM 文档给 Qwen3 用的工具 parser 是 hermes，思考内容用 --reasoning-parser qwen3 分出来[[10]](https://qwen.readthedocs.io/en/latest/deployment/vllm.html)。
 
@@ -263,7 +263,7 @@ AngelSlim 在 1 张 H20 上用 vLLM v0.11.2 测的结果，num_speculative_token
 
 投机解码换的是单流延迟。并发上来以后，GPU 本来就在满负荷算大 batch，草稿多出的前向和被拒的 token 都是额外开销，吞吐可能反而下降。实际做法是按并发分两套配置：交互式、低并发的服务开 EAGLE3，离线批量、高并发的服务关掉。中间地带用第 6 章的压测脚本两套各扫一遍，看交叉点落在多少并发。
 
-# 第 6 章 性能：官方基准和自己怎么测
+# 第 6 章 性能：官方基准与自测方法
 
 ## 6.1 Qwen 官方的 H20 基准
 
@@ -308,7 +308,7 @@ PORT=30000 OUT=results ./bench.sh
 
 Spheron 给 H100 FP8 单流列的是 65 到 80 tok/s，并注明是 2026 年 vLLM 的估算[[8]](https://www.spheron.network/blog/deploy-qwen3-gpu-cloud/)，按 98 的上限折算是六到八成，可以当作新版本能接近的上沿。
 
-拿自己的数字对照时，1 并发达到理论上限的四成以上算正常。低于两成，先看启动日志里 FP8 是不是走了 DeepGEMM、CUDA Graph 有没有抓上。并发往上扫，输出吞吐应该近似线性增长，直到 ITL 明显变长或 KV 池打满，日志里出现请求排队。拐点所在的并发，就是这张卡在这组输入输出长度下的合理上限。
+拿自己的数字对照时，1 并发达到理论上限的四成以上算正常。低于两成，先看启动日志里 FP8 是不是走了 DeepGEMM、CUDA Graph 有没有抓上。并发往上扫，输出吞吐应该近似线性增长，直到 ITL 明显变长或 KV 池用满，日志里出现请求排队。拐点所在的并发，就是这张卡在这组输入输出长度下的合理上限。
 
 ## 6.3 公开的跨引擎数据
 
@@ -363,7 +363,7 @@ Qwen 官方 H20 实测（0.4.6.post1，batch 1）：46.17 tok/s
 
 各卡型跑一遍 choose 的结果：
 
-| 卡型 | 架构 / 显存 / 带宽 | 选择 | mem_fraction | KV token | batch 1 上限 |
+| 卡型 | 架构、显存与带宽 | 选择 | mem_fraction | KV token | batch 1 上限 |
 |-|-|-|-|-|-|
 | B200 | SM100 / 180 GB / 8.0 TB/s | FP8 TP1 | 0.854 | 约 49.3 万 | 233 |
 | H200、H20 141G | SM90 / 141 GB / 4.8 TB/s | FP8 TP1 | 0.903 | 约 38.5 万 | 140 |
@@ -435,7 +435,7 @@ Qwen3.8-27B 在 SGLang 里是 [Qwen3_5ForConditionalGeneration](https://github.c
 
 这样显存就分成了两个池：KV 池按 token 算，状态池按请求算。KV 池再大，状态槽用完了新请求也进不来。vLLM 用混合 KV 缓存管理器处理同一个问题，按层类型分组管理[[36]](https://docs.vllm.ai/en/latest/design/hybrid_kv_cache_manager.html)，SGLang 则用一个配比参数决定两个池各占多少。
 
-## 8.2 配比怎么算
+## 8.2 配比的计算方法
 
 这个参数是 --mamba-full-memory-ratio，定义在 [schedule.py:220](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/schedule.py#L220)，默认 0.9。SGLang 在 [\_calculate_mamba_ratio](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/kv_cache_configurator.py#L3062) 读取它，在 [kv_cache_configurator.py:3352](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/kv_cache_configurator.py#L3352) 把权重以外的剩余显存按 r ÷（1 + r） 分给状态池，剩下的给 KV 池。
 

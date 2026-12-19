@@ -1,16 +1,16 @@
 # SGL-26｜实战｜Qwen4-35B-A3B：源码热路径、三级权重外移与 DFlash2 投机部署
 
-> **主张（一句话结论）**：在 SGLang 主干 `13e05b5`（发行版 `v1.0.0`、`lmsysorg/sglang:qwen4` 镜像及 Day-0 PR `#55182`）上部署 105.84 GiB 的 Qwen4-35B-A3B，第一判断不是先调并行度，而是按单卡显存容量把“GPU 主干权重 + 20.48B PLE n-gram 表 + 256 个路由专家”切到正确层级（96 GB 卡全留 GPU，32 GB RTX 5090 只卸 PLE 到主机 RAM，128 GB DGX Spark BF16 走 `file` mmap 限 8 GiB RSS，16 GB 实验性分页每层常驻 32/256 专家保住 decode CUDA Graph）；第二判断是接受 SGLang“BF16 主 KV（20 KiB/tok）+ FP8 Indexer（320 B/tok，强制 `page_size=64`）+ BF16 GDN 状态（31.55 MiB/槽）”的组合，并按吞吐与显存余量在内置 MTP（NEXTN 3/1/4）与外挂块扩散 DFlash2（`block_size=8` + 块校验）之间择一落地。
+> **主张（一句话结论）**：在 SGLang 主干 `13e05b5`（发行版 `v1.0.0`、`lmsysorg/sglang:qwen4` 镜像及 Day-0 PR `#55182`）上部署 105.84 GiB 的 Qwen4-35B-A3B，首要决定在于按单卡显存容量把“GPU 主干权重 + 20.48B PLE n-gram 表 + 256 个路由专家”切到正确层级（96 GB 卡全留 GPU，32 GB RTX 5090 只卸 PLE 到主机 RAM，128 GB DGX Spark BF16 走 `file` mmap 限 8 GiB RSS，16 GB 实验性分页每层常驻 32/256 专家保住 decode CUDA Graph）；第二判断是接受 SGLang“BF16 主 KV（20 KiB/tok）+ FP8 Indexer（320 B/tok，强制 `page_size=64`）+ BF16 GDN 状态（31.55 MiB/槽）”的组合，并按吞吐与显存余量在内置 MTP（NEXTN 3/1/4）与外挂块扩散 DFlash2（`block_size=8` + 块校验）之间二选一。
 >
-> **阅读地图**：第 1 章从 Hugging Face safetensors 文件头实测字节出发，拆开 11 个权重模块，并与 Qwen3.8-27B、Qwen3.5-35B-A3B 以及 vLLM `6f7845a` 逐项对照四处工程分叉；第 2 章走读 SGLang `qwen4_exp` 四份核心源码，讲清启动强配钩子、异步 PLE 预取、`alt_stream` QSA 重叠与四路 HC 多流 MTP 融合；第 3 章按 SGL-24 的双池平衡方法核算 31.55 MiB 状态单槽与 20.3125 KiB/tok KV 单价，给出 2K 到 1M 的完整平衡配比与长上下文分流边界；第 4 章覆盖 B300/B200/H200、RTX PRO 6000、DGX Spark、RTX 5090 与 16 GB 实验性分页专家的 16 组算账、可复制命令及 Cookbook 实测拆解；第 5 章深入比较内置 MTP 与外挂 DFlash2、Marlin W4A16 与 `flashinfer_cutlass` W4A4 的选型分水岭；第 6 章给出 AMD MI350X/MI355X、真武 PPU（M890/810E）与华为昇腾 NPU（A5/A3）三平台异构配方；第 7 章展开原生 `Qwen4Tokenizer`、`qwen4` 思考解析器、原生 XML 严格工具调用（XGrammar）与官方两套采样参数；第 8 章提供离线规划、启动日志 7 行必查清单与 7 类高频故障排障表；第 9 章列出诚实清单、参考文献与修订记录。
+> **阅读地图**：第 1 章从 Hugging Face safetensors 文件头实测字节出发，拆开 11 个权重模块，并与 Qwen3.8-27B、Qwen3.5-35B-A3B 以及 vLLM `6f7845a` 逐项对照四处工程分叉；第 2 章走读 SGLang `qwen4_exp` 四份核心源码，讲清启动强配钩子、异步 PLE 预取、`alt_stream` QSA 重叠与四路 HC 多流 MTP 融合；第 3 章按 SGL-24 的双池平衡方法核算 31.55 MiB 状态单槽与 20.3125 KiB/tok KV 单价，给出 2K 到 1M 的完整平衡配比与长上下文分流边界；第 4 章覆盖 B300/B200/H200、RTX PRO 6000、DGX Spark、RTX 5090 与 16 GB 实验性分页专家的 16 组算账、可复制命令及 Cookbook 实测拆解；第 5 章深入比较内置 MTP 与外挂 DFlash2、Marlin W4A16 与 `flashinfer_cutlass` W4A4 的选型分水岭；第 6 章给出 AMD MI350X/MI355X、真武 PPU（M890/810E）与华为昇腾 NPU（A5/A3）三平台异构配方；第 7 章展开原生 `Qwen4Tokenizer`、`qwen4` 思考解析器、原生 XML 严格工具调用（XGrammar）与官方两套采样参数；第 8 章提供离线规划、启动日志 7 行必查清单与 7 类高频故障排障表；第 9 章列出诚实清单与参考文献。
 >
-> **配套代码**：[26-qwen4-35b-a3b-deploy](../26-qwen4-35b-a3b-deploy)（含 `plan.py`、`test_plan.py`、`smoke.py`、`bench.sh`） · [Colab Notebook](../colab/26-qwen4-35b-a3b-deploy.ipynb)
+> **配套代码**：[26-qwen4-35b-a3b-deploy](../26-qwen4-35b-a3b-deploy)（含 `plan.py`、`test_plan.py`、`smoke.py`、`bench.sh`），以及 [Colab Notebook](../colab/26-qwen4-35b-a3b-deploy.ipynb)
 
 ---
 
 # 第 1 章 模型拆账与引擎分叉：把 105.84 GiB 切开，看清 SGLang 和 vLLM 的四处取舍
 
-在 SGL-24 里我们拆过 Qwen3.8-27B 与 Qwen3.5-35B-A3B 的混合注意力显存账，但把同一个算账习惯直接搬到 Qwen4-35B-A3B（`Qwen/Qwen4-35B-A3B`，提交 `c93e56b887`，2026-12-03 发布）上，第一步就会踩空。型号名同样带 `35B-A3B`，可它的 BF16 磁盘体积不是 70 GiB 左右，而是 **105.84 GiB（113.65 GB）**——多出来的 **38.15 GiB** 来自挂在第 2 层之前的 20.48B 参数 **PLE（Per-Layer / n-gram embedding）表**，不进核心计算，却决定一张 32 GB 或 96 GB 显卡到底能不能把它装下 [[1]](https://huggingface.co/Qwen/Qwen4-35B-A3B)。
+在 SGL-24 里我们拆过 Qwen3.8-27B 与 Qwen3.5-35B-A3B 的混合注意力显存账，但把同一个算账习惯直接搬到 Qwen4-35B-A3B（`Qwen/Qwen4-35B-A3B`，提交 `c93e56b887`，2026-12-03 发布）上，第一步就会踩空。型号名同样带 `35B-A3B`，可它的 BF16 磁盘体积远超 70 GiB，达到 **105.84 GiB（113.65 GB）**——多出来的 **38.15 GiB** 来自挂在第 2 层之前的 20.48B 参数 **PLE（Per-Layer / n-gram embedding）表**，不进核心计算，却决定一张 32 GB 或 96 GB 显卡到底能不能把它装下 [[1]](https://huggingface.co/Qwen/Qwen4-35B-A3B)。
 
 ## 1.1 架构几何与三代 Qwen 混合模型横向对照
 
@@ -70,7 +70,7 @@
 
 这里给一条不绕弯的路由规则：**如果你的流量是 128K–1M 的超长上下文并发，SGLang 的 20 KiB/tok BF16 主 KV 会比 vLLM 的 5.625 KiB/tok NVFP4 主 KV 多吃 3.5 倍显存，直接路由给 vLLM；如果你的流量是 2K–64K 的对话、代码生成、Agent 工具调用，或者手里是 32 GB RTX 5090 / 96 GB RTX PRO 6000 想靠 NVFP4 + DFlash2 拉满吞吐，SGLang 就是主战场。**
 
-> **回到主线**：把 105.84 GiB 拆成 GPU 主干与可外移的 PLE 表之后，SGLang 走的是“BF16 主 KV + BF16 GDN 状态 + 分层 PLE/专家外移 + DFlash2 块扩散”路线，它的主战场是 32 GB 到 288 GB 显卡的中短上下文与高并发吞吐，而不是硬扛单卡多条 1M 长上下文。
+> **回到主线**：把 105.84 GiB 拆成 GPU 主干与可外移的 PLE 表之后，SGLang 走的是“BF16 主 KV + BF16 GDN 状态 + 分层 PLE/专家外移 + DFlash2 块扩散”路线，它的主战场是 32 GB 到 288 GB 显卡的中短上下文与高并发吞吐，而不是在单卡上强跑多条 1M 长上下文。
 
 ---
 
@@ -84,11 +84,11 @@
 
 在模型权重真正进入显存之前，SGLang 的参数解析管线会按架构名 `@_register_for("Qwen4ExpForConditionalGeneration")` 调用 `_qwen4_exp_overrides()`（仅 100 行代码，每一条都是线上踩坑的直接来源） [[4]](https://github.com/sgl-project/sglang/blob/13e05b5/python/sglang/srt/arg_groups/model_overrides/qwen4_exp.py)：
 
-1. **PD 分离 + MORI 传输禁 `pp_size > 1`（L28–37）**：如果启用了预填充/解码分离且传输后端是 `mori`，同时传了 `--pp-size > 1`，启动期直接抛 `ValueError`。原因是 MORI 尚未跨流水线阶段同步全局 QSA 压缩状态描述符。
+1. **PD 分离 + MORI 传输禁 `pp_size > 1`（L28–37）**：如果启用了预填充与解码分离且传输后端是 `mori`，同时传了 `--pp-size > 1`，启动期直接抛 `ValueError`。原因是 MORI 尚未跨流水线阶段同步全局 QSA 压缩状态描述符。
 2. **明确禁用 `--enable-unified-memory`（L38–39）**：哪怕在 DGX Spark 这种硬件统一内存机器上，也**不能**传 `--enable-unified-memory`，直接抛 `ValueError`；DGX Spark 的正确做法是用 `--ple-offload-backend file` 或压低 `--mem-fraction-static`。
 3. **PLE 卸载默认策略（L42–48）**：当用户既没传 `--ple-offload-embedding` 也没传 `--no-ple-offload-embedding`（即 `cfg.ple_offload_embedding is None`）时，引擎按 `get_platform().is_cuda and model_config.dtype == torch.bfloat16` 自动赋值。换句话说，**在 CUDA 上跑 BF16 会静默把 38.15 GiB PLE 卸到主机 RAM**，而在 CUDA 上跑 FP8 或 NVFP4 默认会把 19.07 GiB PLE 留在 GPU！如果主机内存小于 48 GiB 却跑 BF16，或者 32 GB 5090 跑 NVFP4 忘了加 `--ple-offload-embedding`，就会分别在主机 OOM 或显存 OOM。
 4. **密集版禁 `--enable-layernorm-sp`，MoE 自动清理 `moe_dense_tp_size=1`（L50–54）**：保证 MoE 路由层与非路由层并行切分不打架。
-5. **SM100（B200/B300/GB300）默认注意力后端判定（L56–70）**：若未手动指定 `--attention-backend`，在 SM100 上先默认 `triton`；仅当底层默认是 `trtllm_mha` 且并非“无 Mamba extra-buffer + 开 RadixCache + 无投机”的冲突组合时，才切换为 `trtllm_mha`。
+5. **SM100（B200/B300/GB300）默认注意力后端判定（L56–70）**：若未手动指定 `--attention-backend`，在 SM100 上先默认 `triton`；仅当底层默认是 `trtllm_mha` 且未落入“无 Mamba extra-buffer + 开 RadixCache + 无投机”的冲突组合时，才切换为 `trtllm_mha`。
 6. **FP8 Indexer 硬件白名单与强制 `page_size=64`（L76–98）**：
    - `--qsa-indexer-dtype fp8_e4m3` 使用 TileLang FP8 GEMM，只放行 `is_cuda and (is_sm90 or is_sm100 or is_sm120)`，同时要求模型存在压缩 QSA profile；在 Ampere（A100 SM80）或 Ada（L40S/4090 SM89）上传这个参数会在启动期立即报错退出。
    - 只要 `parse_qsa_profile(hf_config)` 非空（Qwen4-35B-A3B 的 `compress_ratio = 4`），引擎无条件写入 `overrides["page_size"] = 64` 并打印日志 `Setting page size to 64 for compressed QSA (full//ratio compressed addressing).`。原因是压缩 Indexer 槽位按 `full_slot // 4` 整除寻址，任意非页对齐的逐 token 槽位都会导致块内索引错位。
@@ -116,7 +116,7 @@
 
 看 10 层稀疏全注意力 `Qwen4ExpAttentionDecoderLayer.self_attention`（`models/qwen4_exp.py` L2153–2256） [[7]](https://github.com/sgl-project/sglang/blob/13e05b5/python/sglang/srt/models/qwen4_exp.py)，里面藏着三处省延迟的细活：
 
-1. **小 batch 双流重叠（`_QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD = 1024`，L136、L2204–2234）**：在 CUDA Graph 捕获模式下，只要当前 batch 的 token 数小于 1024（覆盖几乎全部 decode 与投机验证步），`self_attention` 会让辅助流 `self.alt_stream` 等待主流后，**在主流算 `_prepare_qkv_gate` 的同时，在 `alt_stream` 并行跑 `_compute_qsa_topk_indices`**，算完后主流等 `alt_stream` 并用 `topk_indices.record_stream(current_stream)` 通知内存池防提前回收。超过 1024 token（大 chunk prefill）时计算已打满 SM，再拆流收益低，自动退回串行。
+1. **小 batch 双流重叠（`_QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD = 1024`，L136、L2204–2234）**：在 CUDA Graph 捕获模式下，只要当前 batch 的 token 数小于 1024（覆盖几乎全部 decode 与投机验证步），`self_attention` 会让辅助流 `self.alt_stream` 等待主流后，**在主流算 `_prepare_qkv_gate` 的同时，在 `alt_stream` 并行跑 `_compute_qsa_topk_indices`**，算完后主流等 `alt_stream` 并用 `topk_indices.record_stream(current_stream)` 通知内存池防提前回收。超过 1024 token（大 chunk prefill）时计算已占满 SM，再拆流收益低，自动退回串行。
 2. **MTP decode 步跳过 Indexer（L2161–2196）**：`_compute_qsa_topk_indices_eager` 先查 `sparse_backend.should_reuse_mtp_sparse_indices(forward_batch)`；若是 MTP 草稿解码步，直接 `lookup_mtp_sparse_indices()` 复用 `draft_extend` 阶段捕获好的 top-k 块索引，整个 Indexer 甚至不进入 decode 图——这与 vLLM 的 `index_share_for_mtp_iteration` 异曲同工。
 3. **3D 门控就地融合（L2247–2255）**：注意力输出之后有一道输出门控 `attn_output * sigmoid(gate)`，在 CUDA 上直接把带 stride 的 3D `gate` 视图喂给 `fused_sigmoid_mul(attn_output, gate, inplace=True)`，消掉了 `gate.reshape` 拷贝与两次独立 kernel 发射。
 
@@ -132,7 +132,7 @@
 
 ---
 
-# 第 3 章 双池平衡账：BF16 主 KV + FP8 Indexer 与 BF16 GDN 状态怎么分显存
+# 第 3 章 双池平衡账：BF16 主 KV + FP8 Indexer 与 BF16 GDN 状态的显存切分
 
 拿到一张显卡，减掉 GPU 主干权重（和留 GPU 时的 PLE 表、DFlash2 草稿权重）后，剩下的静态显存要切给两个互不相通的池子：**Mamba/PLE 状态池（按并发请求数 × 槽数增长）** 和 **QSA KV 池（按所有活跃与缓存 token 总数增长）**。如果切歪了，要么 KV 池还空着一半、新请求却因为没状态槽在队列里干等，要么状态槽绰绰有余、长请求一来直接把 KV 池打爆触发重算或抢占。本章所有公式都已写进 `26-qwen4-35b-a3b-deploy/plan.py` 并有 12 个单元测试锁定，下文数字可直接复算。
 
@@ -172,14 +172,14 @@ SGLang Cookbook 在全部 NVIDIA、AMD 与昇腾配方里把 `--mamba-ssm-dtype 
 
 注意 TP2 的一个小细节：主 KV 只有 2 个头，TP2 每卡恰好切走 1 个头，主 KV 减半到 10 KiB/tok；但 Indexer 只有 1 个头（`indexer_kv_heads = 1`），TP2 无法再切分，因此每卡保留 320 B/tok，合计 10,560 B/tok（不是严格折半的 10,400 B）。另外，强制 `page_size = 64` 意味着 RadixCache 前缀复用的最小对齐单位是 64 token——系统提示词尾部的零头（不足 64 token）不会被命中，每条活跃序列末尾平均也会浪费 32 token（约 0.64 MiB）页内碎片，对 8K 以上请求影响不足 0.4%，对几百 token 的短请求在规划并发时要多留 5% 冗余。
 
-## 3.3 一个槽值多少 token？以及 2K 到 1M 的双池平衡配比
+## 3.3 单槽折算 token 数与 2K 到 1M 的双池平衡配比
 
 把状态单槽除以单 token KV，立得兑换率：
 
 - **BF16 状态 + FP8 Indexer**：$33,079,296 / 20,800 \approx \mathbf{1,590.35\text{ token/槽}}$。
 - **FP32 状态 + FP8 Indexer**：$64,536,576 / 20,800 = \mathbf{3,102.72\text{ token/槽}}$。
 
-沿用 SGL-24 推导的双池平衡公式：若工作负载平均活跃序列长度为 $L$，RadixCache 状态保留策略每条请求占 $S$ 槽（`extra_buffer` 为 5，`extra_buffer_lazy` 为 4，`no_buffer` 为 3，`radix_off` 为 1），投机解码额外占 $D$ 槽（`none` 为 0，`mtp` NEXTN 3/1/4 为 4，`dflash2` block 8 为 8），则让两池同时打满的平衡配比（状态池容量 ÷ KV 池容量）为：
+沿用 SGL-24 推导的双池平衡公式：若工作负载平均活跃序列长度为 $L$，RadixCache 状态保留策略每条请求占 $S$ 槽（`extra_buffer` 为 5，`extra_buffer_lazy` 为 4，`no_buffer` 为 3，`radix_off` 为 1），投机解码额外占 $D$ 槽（`none` 为 0，`mtp` NEXTN 3/1/4 为 4，`dflash2` block 8 为 8），则让两池同时用满的平衡配比（状态池容量 ÷ KV 池容量）为：
 
 $$r = \frac{(S + D) \cdot \text{slot\_bytes}}{L \cdot \text{kv\_bytes}}$$
 
@@ -187,7 +187,7 @@ $$r = \frac{(S + D) \cdot \text{slot\_bytes}}{L \cdot \text{kv\_bytes}}$$
 
 | 平均长度 $L$（token） | 无投机 `extra_buffer` ($S+D=5$) | MTP NEXTN `extra_buffer` ($S+D=9$) | DFlash2 `extra_buffer` ($S+D=13$) | MTP + 关 Radix (`radix_off`, $S+D=5$) | 主导瓶颈池 |
 |---|---|---|---|---|---|
-| 2,048（短问答/代码补全） | 3.88 | **6.99** | **10.10** | 3.88 | 极度偏向状态池 |
+| 2,048（短问答与代码补全） | 3.88 | **6.99** | **10.10** | 3.88 | 极度偏向状态池 |
 | 4,096（常规对话） | 1.94 | 3.49 | **5.05** | 1.94 | 明显偏向状态池 |
 | 9,216（8K 进 1K 出基准） | 0.86 | **1.55** | **2.24** | **0.86** | 状态池略大于 KV 池 |
 | 32,768（32K 多轮 Agent） | 0.24 | **0.44** | 0.63 | 0.24 | 转向 KV 池主导 |
@@ -201,9 +201,9 @@ $$r = \frac{(S + D) \cdot \text{slot\_bytes}}{L \cdot \text{kv\_bytes}}$$
 
 ## 3.4 什么时候显式钉死并发，以及何时该分流给 vLLM
 
-在 SGLang 里控制两池有两个直接抓手：
+在 SGLang 里控制两池有两个直接手段：
 
-1. **显存宽裕的数据中心卡（H200 / B200 / B300）**：如果线上就是明确的短对话或高并发 Agent（如 $L \le 8\text{K}$），且发现启动日志里状态池槽位远少于预期并发数，用 `--max-mamba-cache-size` 或调整 `--mamba-full-memory-ratio` 把状态池配额拉齐到目标并发 × $(S+D)$，不要让 KV 池空置着却把请求卡在 Mamba 槽分配上。
+1. **显存宽裕的数据中心卡（H200 / B200 / B300）**：如果线上就是明确的短对话或高并发 Agent（如 $L \le 8\text{K}$），且发现启动日志里状态池槽位远少于预期并发数，用 `--max-mamba-cache-size` 或调整 `--mamba-full-memory-ratio` 把状态池配额调到目标并发 × $(S+D)$，不要让 KV 池空置着却把请求卡在 Mamba 槽分配上。
 2. **显存紧张的 32 GB 消费卡（RTX 5090）**：剩余显存只有 2.18–4.23 GiB，此时绝不能把状态槽挥霍在 `extra_buffer`（5 槽）上。开启 `--disable-radix-cache` 把 $S$ 从 5 压到 1，单条 MTP 请求的状态开销瞬间从 9 槽（283.9 MiB）降到 5 槽（157.7 MiB），再叠加 `--max-running-requests 4 --max-total-tokens 16384`，就可以把状态池锁定在约 0.62 GiB、KV 池锁定在约 0.32 GiB，把剩下来的每一百 MiB 留给 CUDA Graph 和激活工作区。
 3. **反例与失效边界**：因为 SGLang 的主 KV 维持在 20.3125 KiB/tok，单条 1,048,576 token 序列光主 KV 就要 **20.31 GiB**（还不算状态槽与激活）。在一张 96 GB RTX PRO 6000（NVFP4 留 PLE 在 GPU 后剩余 35.75–36.86 GiB）上，跑满 1M 上下文并发上限不过 1 条多；而在 32 GB RTX 5090 上连一条 256K 序列（5.08 GiB 主 KV）都装不进剩下的 4.23 GiB。**遇到 256K–1M 多并发业务，正确做法是把该租户路由到启用原生 NVFP4 主 KV（5.938 GiB / 1M）的 vLLM，而不是在 SGLang 上把 `--mem-fraction-static` 硬推到 0.98 赌 OOM。**
 
@@ -213,7 +213,7 @@ $$r = \frac{(S + D) \cdot \text{slot\_bytes}}{L \cdot \text{kv\_bytes}}$$
 
 # 第 4 章 按卡型三级外移：数据中心、工作站、32 GB 消费卡与 16 GB 实验性分页
 
-硬件显存从 288 GB（B300）到 16 GB 跨度整整 18 倍。SGLang 没有试图用一套通用参数强行兼容所有显卡，而是围绕 NVFP4 / FP8 / BF16 三套权重，设计了清晰的三级外移阶梯：**96 GB 以上卡全留 GPU（或仅 BF16 自动卸 PLE）→ 32 GB 消费卡全专家留 GPU、仅卸 19.07 GiB PLE 到主机 RAM → 16 GB 显卡把 256 个路由专家也按层分页到 24 GiB 主机内存，每层只留 32 个热专家在 GPU** [[5]](https://github.com/sgl-project/sglang/blob/13e05b5/docs/cookbook/autoregressive/Qwen/Qwen4-35B-A3B.mdx)。
+硬件显存从 288 GB（B300）到 16 GB 跨度整整 18 倍。SGLang 没有试图用一套通用参数强行兼容所有显卡，而是围绕 NVFP4 / FP8 / BF16 三套权重，设计了清晰的三级外移阶梯：**96 GB 以上卡全留 GPU（或仅 BF16 自动卸 PLE）；32 GB 消费卡全专家留 GPU、仅卸 19.07 GiB PLE 到主机 RAM；16 GB 显卡把 256 个路由专家也按层分页到 24 GiB 主机内存，每层只留 32 个热专家在 GPU** [[5]](https://github.com/sgl-project/sglang/blob/13e05b5/docs/cookbook/autoregressive/Qwen/Qwen4-35B-A3B.mdx)。
 
 ![从 96 GB 到 16 GB 显存，SGLang 分三级把权重往主机与磁盘外移](assets/26-qwen4-35b-a3b-deploy/fig-04.svg)
 
@@ -221,7 +221,7 @@ $$r = \frac{(S + D) \cdot \text{slot\_bytes}}{L \cdot \text{kv\_bytes}}$$
 
 下表全部由 `26-qwen4-35b-a3b-deploy/plan.py` 按统一口径（`L = 9,216` 即 8K 进 1K 出、`--mamba-ssm-dtype bfloat16`、`--qsa-indexer-dtype fp8_e4m3`、扣除 900 MiB CUDA 上下文开销、DFlash2 草稿额外计入 1.12 GiB 估算）产出，属于**上线前的离线规划估算**，不替代真机实测：
 
-| 卡型（显存 / 带宽） | 精度 | 投机 | PLE 放置 | `mem_frac` | 每卡权重 (GiB) | 主机 PLE (GiB) | 剩余两池 (GiB) | 平衡比 $r$ | 估算并发 | 估算 KV 容量 (tok) |
+| 卡型（显存与带宽） | 精度 | 投机 | PLE 放置 | `mem_frac` | 每卡权重 (GiB) | 主机 PLE (GiB) | 剩余两池 (GiB) | 平衡比 $r$ | 估算并发 | 估算 KV 容量 (tok) |
 |---|---|---|---|---|---|---|---|---|---|---|
 | B300 288G (8.0 TB/s) | BF16 | MTP | 主机 RAM | 0.85 | 67.69 | 38.15 | 159.36 | 1.55 | 349 | 3,222,179 |
 | B300 288G (8.0 TB/s) | FP8 | DFlash2 | 留 GPU | 0.85 | 57.14 | 0.00 | 169.91 | 2.24 | 293 | 2,704,358 |
@@ -283,7 +283,7 @@ sglang serve \
 
 这三行实测数据里藏着三个直接影响上线配置的工程判断：
 
-1. **PLE 卸到主机 RAM 是极划算的显存交易**：在同一张 PRO 6000 上，把 19.07 GiB PLE 搬到主机 RAM，峰值显存直降 **19.03 GiB**（46.89 → 27.86 GiB），TTFT 几乎纹丝不动（2.096 s vs 2.094 s），端到端吞吐只掉了 **2.2%**（204.17 → 199.75 tok/s），中位 decode 仅降 4.8%（400.91 → 381.53 tok/s）。原因是第 2 章源码走读里看到的 Layer 1 异步 `start_prefetch` + FP8 原精度 Triton UVA gather，把单步查表字节压到极小（4 个验证 token × 2048 B = 8 KiB/步），完全隐藏在上一层 GDN+MoE 计算后面。
+1. **PLE 卸到主机 RAM 是极划算的显存交易**：在同一张 PRO 6000 上，把 19.07 GiB PLE 搬到主机 RAM，峰值显存直降 **19.03 GiB**（从 46.89 降到 27.86 GiB），TTFT 几乎纹丝不动（2.096 s vs 2.094 s），端到端吞吐只掉了 **2.2%**（从 204.17 降到 199.75 tok/s），中位 decode 仅降 4.8%（从 400.91 降到 381.53 tok/s）。原因是第 2 章源码走读里看到的 Layer 1 异步 `start_prefetch` + FP8 原精度 Triton UVA gather，把单步查表字节压到极小（4 个验证 token × 2048 B = 8 KiB/步），完全隐藏在上一层 GDN+MoE 计算后面。
 2. **为什么 32 GB RTX 5090 端到端比 96 GB PRO 6000 还快（248.74 vs 199.75 tok/s）**：两张卡都是 SM120 Blackwell、同为 1,792 GB/s GDDR7 带宽，但桌面 RTX 5090 的 boost 核心频率与热功耗墙高于工作站卡 PRO 6000，体现在 8K prefill 的 TTFT 上就是 **1.381 s vs 2.094 s**，光首 token 延迟就快出 0.71 秒，拉高了整段 8K/1K 的端到端吞吐（中位 TPOT 2.25 ms，约合 444 tok/s 峰值解码节奏）。需要注意 Cookbook 也诚实标注：合成 `random-ids` 提示常产生重复输出，容易把投机平均接受长度推高到 3.30–3.49，真实线上业务的平均接受长度通常会更低。
 3. **RTX 5090 上 MTP 与 DFlash2 两套配方的显存差异**：Cookbook §2.6 与 `qwen4.jsx` 为 5090 明确拆了两套参数 [[10]](https://github.com/sgl-project/sglang/blob/13e05b5/docs/src/snippets/configs/Qwen/qwen4.jsx)——`None` 与 `DFlash2` 允许开 RadixCache（`--mem-fraction-static 0.90 --max-total-tokens 32768 --max-running-requests 16 --chunked-prefill-size 2048 --cuda-graph-backend-prefill disabled`，峰值约 27.9–29.6 GiB），而 MTP（FlashInfer GDN + NEXTN 3/1/4，峰值约 28.8 GiB）必须关掉 RadixCache 并压紧预填充块与并发上限（`--mem-fraction-static 0.93 --disable-radix-cache --max-total-tokens 16384 --max-running-requests 4 --chunked-prefill-size 512 --cuda-graph-max-bs-decode 4 --cuda-graph-backend-prefill disabled`）。宿主机均需预留至少 **25 GiB** 空闲 RAM 给 PLE 表，另加启动与操作系统余量。
 
@@ -373,7 +373,7 @@ sglang serve \
   --port 30000
 ```
 
-## 4.5 16 GB 显存实验性分页专家：为什么 32 常驻比 30 常驻快 5 倍
+## 4.5 16 GB 显存实验性分页专家：32 常驻比 30 常驻快 5 倍的原因
 
 如果你的显卡只有 **16 GB VRAM**（且主机有 64 GB 以上 RAM，显卡为 SM90/SM100/SM120 以支持 FP8 QSA Indexer），连 NVFP4 的 24.57 GiB 主干都放不下，这时候就需要第三级外移——**分页专家（`--enable-paged-experts`）** [[5]](https://github.com/sgl-project/sglang/blob/13e05b5/docs/cookbook/autoregressive/Qwen/Qwen4-35B-A3B.mdx) [[10]](https://github.com/sgl-project/sglang/blob/13e05b5/docs/src/snippets/configs/Qwen/qwen4.jsx)。
 
@@ -431,7 +431,7 @@ sglang serve \
 
 # 第 5 章 投机解码与 MoE 后端：内置 MTP（NEXTN）还是外挂 DFlash2
 
-Qwen4-35B-A3B 单步只激活约 3B 参数（FP8 权重读取约 4.5 GB，NVFP4 更低），在 H200 / B200 / PRO 6000 / 5090 上小 batch 解码全卡在显存带宽墙上，算力单元大部分时间空转。想把单流解码拉过 300 tok/s，或者把中等并发拉过 1,700 tok/s，投机解码不是可选项而是主杠杆。在 SGLang 里有两条互斥路线，且与 SM12x 上的 MoE 后端选择紧密耦合。
+Qwen4-35B-A3B 单步只激活约 3B 参数（FP8 权重读取约 4.5 GB，NVFP4 更低），在 H200 / B200 / PRO 6000 / 5090 上小 batch 解码全卡在显存带宽墙上，算力单元大部分时间空转。想把单流解码拉过 300 tok/s，或者把中等并发拉过 1,700 tok/s，投机解码是拉升吞吐的主杠杆，几乎必开。在 SGLang 里有两条互斥路线，且与 SM12x 上的 MoE 后端选择紧密耦合。
 
 ## 5.1 内置 MTP（NEXTN）与外挂 DFlash2 逐项对比
 
@@ -459,7 +459,7 @@ Cookbook §2.5 在一张 96 GB RTX PRO 6000（NVFP4、PLE 留 GPU、Marlin 路�
 
 ## 5.3 SM12x 上的 MoE 后端分叉：Marlin（W4A16）vs `flashinfer_cutlass`（W4A4）
 
-在 Blackwell 消费/工作站卡（SM120：RTX PRO 6000、RTX 5090）上跑 `RadixArk/Qwen4-35B-A3B-NVFP4` 时，SGLang 默认自动选用 **Marlin** 后端运行 ModelOpt NVFP4 路由专家（W4A16：权重量化为 NVFP4，激活保持 BF16 反量化计算）。它和 `--moe-runner-backend flashinfer_cutlass`（W4A4：权重和激活全走 NVFP4 Tensor Core）的取舍被 Cookbook §2.5 说得很透 [[5]](https://github.com/sgl-project/sglang/blob/13e05b5/docs/cookbook/autoregressive/Qwen/Qwen4-35B-A3B.mdx)：
+在 Blackwell 消费与工作站卡（SM120：RTX PRO 6000、RTX 5090）上跑 `RadixArk/Qwen4-35B-A3B-NVFP4` 时，SGLang 默认自动选用 **Marlin** 后端运行 ModelOpt NVFP4 路由专家（W4A16：权重量化为 NVFP4，激活保持 BF16 反量化计算）。它和 `--moe-runner-backend flashinfer_cutlass`（W4A4：权重和激活全走 NVFP4 Tensor Core）的取舍被 Cookbook §2.5 说得很透 [[5]](https://github.com/sgl-project/sglang/blob/13e05b5/docs/cookbook/autoregressive/Qwen/Qwen4-35B-A3B.mdx)：
 
 - **选默认 Marlin（W4A16）的场景**：单流低延迟、中等并发（`c = 1` 到 `c = 32`）以及所有 **DFlash2** 负载。在 decode 小 batch 矩阵乘里，反量化开销完全被显存带宽盖住，而 Marlin 免去了动态激活量化内核的启动延迟与额外精度损失，跑出上述 320.3 / 1,167.8 / 1,757.2 tok/s 的最高 DFlash2 吞吐。
 - **切 `--moe-runner-backend flashinfer_cutlass`（W4A4）的场景**：两类计算密集负载——一是 **8K 以上长 prompt 的首 token 延迟（TTFT）**，Cookbook 实测在 8K 输入下切 `flashinfer_cutlass` 可把 TTFT 再压低 **9%–10%**；二是 **`c = 32` 高并发叠加 NEXTN 投机验证**（一次验证 $32 \times 4 = 128$ 个 token），此时 MoE 已从带宽瓶颈跨入算力瓶颈，W4A4 的 FP4 Tensor Core 吞吐优势才体现出来。
@@ -557,7 +557,7 @@ A5 上两条已验证配方（均带 `--json-model-override-args '{"language_mod
 
 另外留意第 2 章源码 `models/qwen4_exp_mtp.py` L129–140：在 NPU 上如果主模型是量化版而 MTP 头是非量化版，`_npu_quant_context()` 会自动覆写 `SGLANG_DEEPEP_BF16_DISPATCH=True` 与 `DEEP_NORMAL_MODE_USE_INT8_QUANT=False`，避免 MTP 头掉进 INT8 量化路径导致接受率崩塌。
 
-> **回到主线**：非 NVIDIA 三平台已经都有可复现的 Day-0 落地路径，核心是认清各自的专属后端与命名差异——AMD 用 AITER + EAGLE 且从 `/tmp` 启动，真武用 SAIL + `fa3` + `NEXTN`，昇腾 A5 需手动合两份 PR + 编译 `sgl-kernel-npu` 并按 FP8 TP1 或 BF16 TP2+DP2 部署。
+> **回到主线**：非 NVIDIA 三平台已经都有可复现的 Day-0 部署路径，核心是认清各自的专属后端与命名差异——AMD 用 AITER + EAGLE 且从 `/tmp` 启动，真武用 SAIL + `fa3` + `NEXTN`，昇腾 A5 需手动合两份 PR + 编译 `sgl-kernel-npu` 并按 FP8 TP1 或 BF16 TP2+DP2 部署。
 
 ---
 
@@ -569,9 +569,9 @@ A5 上两条已验证配方（均带 `--json-model-override-args '{"language_mod
 
 Qwen4 检查点自带原生的 `Qwen4Tokenizer`（基于 `tiktoken`），这也是所有配方都强制要求 **`--trust-remote-code`** 的原因 [[5]](https://github.com/sgl-project/sglang/blob/13e05b5/docs/cookbook/autoregressive/Qwen/Qwen4-35B-A3B.mdx)。和传统“先 Jinja 拼长字符串再送分词器”不同，原生 `Qwen4Tokenizer` **直接在 token ID 空间构造对话提示**。这样带来的安全性收益很直接：即便用户输入或网页抓取结果里出现了字面量 `<think>`、`</think>` 或 `<tool_call>`，它们只会被编码为普通文本 token，**绝对不会变成控制 token**，从根源上堵住了提示词里的控制符注入。
 
-模型仓库的 `tokenizer-compat/` 目录下也附带了一份传统 Jinja 聊天模板，仅用于向后兼容旧工具链，且有明确已知差异：它只在连续工具返回全为纯文本且都带合法 `tool_call_id` 时才按调用顺序重排，遇到多模态返回或缺失/未知 ID 则保持输入原序，且不回退旧 `id` 字段；即便渲染出的字符串完全一致，切出的 token ID 仍可能与原生 `Qwen4Tokenizer` 有偏差。在 SGLang 里一律坚持默认加载原生 `Qwen4Tokenizer` 即可。
+模型仓库的 `tokenizer-compat/` 目录下也附带了一份传统 Jinja 聊天模板，仅用于向后兼容旧工具链，且有明确已知差异：它只在连续工具返回全为纯文本且都带合法 `tool_call_id` 时才按调用顺序重排，遇到多模态返回或缺失、未知 ID 则保持输入原序，且不回退旧 `id` 字段；即便渲染出的字符串完全一致，切出的 token ID 仍可能与原生 `Qwen4Tokenizer` 有偏差。在 SGLang 里一律坚持默认加载原生 `Qwen4Tokenizer` 即可。
 
-## 7.2 为什么必须用 `qwen4` 思考解析器及四档 `reasoning_effort`
+## 7.2 专用 `qwen4` 思考解析器与四档 `reasoning_effort`
 
 Qwen4-35B-A3B **默认开启思考模式**（`reasoning_effort = "high"`，`preserve_thinking = True`）。启动参数传 `--reasoning-parser auto` 会自动解析到专用的 `qwen4` 解析器，把思维链分流到 `message.reasoning_content`；**千万不要手填 `qwen3` 或 `qwen3-thinking`**，原因有三点 [[5]](https://github.com/sgl-project/sglang/blob/13e05b5/docs/cookbook/autoregressive/Qwen/Qwen4-35B-A3B.mdx)：
 
@@ -590,7 +590,7 @@ Qwen4-35B-A3B **默认开启思考模式**（`reasoning_effort = "high"`，`pres
 
 关闭思考有三种写法：`reasoning_effort="off"`、`chat_template_kwargs={"enable_thinking": False}` 或顶层 `thinking={"type": "disabled"}`。**每次请求只选一种写法，不要混传**——SGLang 会先合并默认值再交叉校验 `enable_thinking` 与 `chat_template_kwargs.reasoning_effort`，如果解析出 `enable_thinking: False` 却同时带着 `reasoning_effort: "high"`，请求会被直接拒绝报错。另外在多轮 Agent 对话里，`preserve_thinking` 默认为 `True`，务必把上一轮的 `reasoning_content`（或 Anthropic 兼容 `/v1/messages` 的 `thinking` 块）随 `assistant` 消息原样回传，否则模型下一轮就看不到自己先前的推理链；只有明确不想在上下文中续传历史思维链时，才传 `chat_template_kwargs={"preserve_thinking": False}`。
 
-## 7.3 原生 XML 工具调用解析器（`--tool-call-parser auto` / `qwen4`）的五项生产级护栏
+## 7.3 原生 XML 工具调用解析器（`--tool-call-parser auto` / `qwen4`）的五项生产保障
 
 Qwen4 使用原生 XML 工具调用格式，而不是把整段参数塞进脆弱的 JSON 字符串里转义：
 
@@ -607,7 +607,7 @@ celsius
 </tool_call>
 ```
 
-SGLang 的专用 `qwen4` 工具解析器（与 `--tool-call-parser auto` 等价）在生产可用性上做足了五项护栏 [[5]](https://github.com/sgl-project/sglang/blob/13e05b5/docs/cookbook/autoregressive/Qwen/Qwen4-35B-A3B.mdx)：
+SGLang 的专用 `qwen4` 工具解析器（与 `--tool-call-parser auto` 等价）在生产可用性上提供了五项保障 [[5]](https://github.com/sgl-project/sglang/blob/13e05b5/docs/cookbook/autoregressive/Qwen/Qwen4-35B-A3B.mdx)：
 
 1. **流式与非流式共用单一按行扫描器**：标签只有独占一行时才算结构标记，所以参数值或正文里出现的代码/XML 片段（比如 `<parameter=...>` 或 `</tool_call>` 嵌在代码字符串行内）保持纯文本不误触发；整段调用在闭合行到达时一次性完整发出。
 2. **JSON schema 感知参数解码**：解析器会对照工具声明里的类型联合、`enum`/`const`、`anyOf`/`oneOf`/`allOf` 和本地 `$ref` 解码参数值。特别地，**声明为纯 `type: "string"` 的参数原样保留字面文本**，不会把用户传的字符串 `"null"` 或 `"123"` 擅自转成 JSON `null` 或整数 123。非 strict 工具遇到类型不匹配时回退为原始字符串而不直接拒掉。
@@ -674,7 +674,7 @@ print("Reasoning:", getattr(msg, "reasoning_content", None))
 print("ToolCalls:", [(tc.function.name, tc.function.arguments) for tc in (msg.tool_calls or [])])
 ```
 
-> **回到主线**：客户端接入 Qwen4 的成败全在四处细节——永远让服务端加载原生 `Qwen4Tokenizer`、始终用 `--reasoning-parser auto` / `--tool-call-parser auto` 对接专用 `qwen4` 解析器、多轮对话回传 `reasoning_content`，以及严格按思考/非思考两套推荐采样参数切换 `presence_penalty`（0.0 vs 1.5）。
+> **回到主线**：客户端接入 Qwen4 的成败全在四处细节——永远让服务端加载原生 `Qwen4Tokenizer`、始终用 `--reasoning-parser auto` 与 `--tool-call-parser auto` 对接专用 `qwen4` 解析器、多轮对话回传 `reasoning_content`，以及严格按思考与非思考两套推荐采样参数切换 `presence_penalty`（0.0 vs 1.5）。
 
 ---
 
@@ -706,7 +706,7 @@ python3 plan.py --cookbook
 
 服务打印 `The server is fired up and ready to roll!` 之前，把启动日志往上翻，按顺序核对这 7 行关键信号：
 
-| 核对项 | 期望日志信号 / 数值 | 异常时的直接含义 |
+| 核对项 | 期望日志信号与数值 | 异常时的直接含义 |
 |---|---|---|
 | 1. 页粒度强锁 | `Setting page size to 64 for compressed QSA` | 未出现说明未识别到压缩 QSA 配置或走错模型类 |
 | 2. PLE 放置与后端 | 看到 `Qwen4ExpPinnedHostEmbedding`（卸主机 / `file`）或留 GPU 显存增长 ~19.07 GiB | 5090 未见卸载必 OOM；DGX Spark BF16 未见 `file` 必撑爆统一内存 |
@@ -718,7 +718,7 @@ python3 plan.py --cookbook
 
 ## 8.3 7 个高频故障排障速查表
 
-| 故障现象 / 报错信息 | 根因定位 | 精准处置 |
+| 故障现象与报错信息 | 根因定位 | 精准处置 |
 |---|---|---|
 | `ValueError: --qsa-indexer-dtype fp8_e4m3 requires a CUDA SM90/SM100/SM120 GPU` | 在 Ampere（A100）或 Ada（4090/L40S）上传了 FP8 Indexer | 删掉 `--qsa-indexer-dtype fp8_e4m3`，回退 BF16 索引（每 token 仅多 320 B） |
 | `ValueError: Qwen4-Exp does not support --enable-unified-memory yet` | 在 DGX Spark 或普通主机误加了 `--enable-unified-memory` | 移除该参数；DGX Spark BF16 改用 `--ple-offload-backend file --mem-fraction-static 0.70` |
@@ -733,7 +733,7 @@ python3 plan.py --cookbook
 
 ---
 
-# 第 9 章：诚实清单、参考文献与修订记录
+# 第 9 章：诚实清单与参考文献
 
 ## 9.1 诚实清单（哪些已实测核对，哪些是离线估算或上游待验）
 
@@ -751,7 +751,7 @@ python3 plan.py --cookbook
 - [[2]](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) Hugging Face — `Qwen/Qwen4-35B-A3B-FP8`（官方 FP8 检查点，仅路由专家/MTP/PLE 量化，总 60.16 GB）
 - [[3]](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) Hugging Face — `RadixArk/Qwen4-35B-A3B-NVFP4`（NVFP4 路由专家 + FP8 PLE，总 46.86 GB）
 - [[4]](https://github.com/sgl-project/sglang/blob/13e05b5/python/sglang/srt/arg_groups/model_overrides/qwen4_exp.py) SGLang 源码 — `python/sglang/srt/arg_groups/model_overrides/qwen4_exp.py`（提交 `13e05b5`，启动强配钩子）
-- [[5]](https://github.com/sgl-project/sglang/blob/13e05b5/docs/cookbook/autoregressive/Qwen/Qwen4-35B-A3B.mdx) SGLang Cookbook — `Qwen4-35B-A3B.mdx`（硬件配置、8K/1K 实测、16 GB 分页专家、推理/工具/采样指南）
+- [[5]](https://github.com/sgl-project/sglang/blob/13e05b5/docs/cookbook/autoregressive/Qwen/Qwen4-35B-A3B.mdx) SGLang Cookbook — `Qwen4-35B-A3B.mdx`（硬件配置、8K/1K 实测、16 GB 分页专家、推理、工具与采样指南）
 - [[6]](https://github.com/vllm-project/recipes/blob/main/models/Qwen/Qwen4-35B-A3B.yaml) vLLM Recipes — `models/Qwen/Qwen4-35B-A3B.yaml`（对照 NVFP4 主 KV 与 PLE UVA 卸载策略）
 - [[7]](https://github.com/sgl-project/sglang/blob/13e05b5/python/sglang/srt/models/qwen4_exp.py) SGLang 源码 — `python/sglang/srt/models/qwen4_exp.py`（PLE 卸载 Triton gather、`file` mmap、QSA `alt_stream` 重叠与 Breakable CUDA Graph）
 - [[8]](https://github.com/sgl-project/sglang/blob/13e05b5/python/sglang/srt/models/qwen4_exp_mtp.py) SGLang 源码 — `python/sglang/srt/models/qwen4_exp_mtp.py`（四路 HC `_fuse_residual_linear_shared` 多流 MTP 头）
@@ -765,8 +765,3 @@ python3 plan.py --cookbook
 - [[16]](https://github.com/sgl-project/sglang/releases/tag/v1.0.0) SGLang Release `v1.0.0`（2026-12 里程碑基线）
 - [[17]](https://github.com/sgl-project/sglang/blob/13e05b5/python/sglang/cli/presets/Qwen--Qwen4-35B-A3B.json) SGLang CLI Presets — `Qwen--Qwen4-35B-A3B.json` / `FP8.json` / `RadixArk--Qwen4-35B-A3B-NVFP4.json`
 - [[18]](24-qwen38-27b-deploy.md) 本系列 SGL-24 — 《Qwen3.8-27B 与 Qwen3.5-35B-A3B 部署指南》（双池平衡配比公式、GDN 状态策略与 HiCache 已知限制）
-
-## 9.3 修订记录
-
-- **v2.0（2026-12-12）**：对标 SGL-24 全面重构并扩充至 9 章 8 图 18 文献——新增 11 模块 safetensors 精确拆账、四份 `qwen4_exp` 源码热路径走读（启动钩子、异步 PLE、`alt_stream` 重叠与多流 MTP）、2K–1M 完整双池平衡表、16 组全卡型离线估算、16 GB 分页专家 32 vs 30 常驻 CUDA Graph 5 倍悬崖拆解、Marlin vs `flashinfer_cutlass` 选型、AMD/真武/昇腾三平台异构配方、原生 `Qwen4Tokenizer`/思考解析器/XML 严格工具调用、7 行启动日志清单与 8 条高频排障表；同步将 `plan.py` 的 DFlash2 标志对齐至上游 `--speculative-dflash-block-size 8`。
-- **v1.0（2026-12-11）**：首版发布（5 章 4 图），给出三档检查点拆账、基础显存公式与 `plan.py` 离线规划器。

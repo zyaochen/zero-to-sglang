@@ -148,7 +148,7 @@ jump forward 是 SGLang 早期的卖点：语法状态确定时，后面几个�
 
 ## 2.7 LoRA 池：按最大 rank 和槽位数一次开好
 
-LoRA 给一个线性层 W 加一个低秩修正 B·A，A 是 r × d_in，B 是 d_out × r，r 远小于隐藏维度，训练只更新 A 和 B[[15]](https://arxiv.org/abs/2106.09685)。服务时底座只有一份，每条请求按自己的 adapter 在底座输出上加 x·Aᵀ·Bᵀ。多 adapter 的难点在于同一个 batch 里不同请求的 A、B 不同，没法拼成一个大矩阵乘。
+LoRA 给一个线性层 W 加一个低秩修正 BA，A 是 r × d_in，B 是 d_out × r，r 远小于隐藏维度，训练只更新 A 和 B[[15]](https://arxiv.org/abs/2106.09685)。服务时底座只有一份，每条请求按自己的 adapter 在底座输出上加 x Aᵀ Bᵀ。多 adapter 的难点在于同一个 batch 里不同请求的 A、B 不同，没法拼成一个大矩阵乘。
 
 Punica 提出 SGMV，一个 kernel 按段处理不同 adapter 的请求[[3]](https://arxiv.org/abs/2310.18547)；S-LoRA 把 adapter 权重和 KV 放进统一分页的内存池，支持几千个 adapter 并发[[4]](https://arxiv.org/abs/2311.03285)。SGLang 的做法更接近 Punica，再加一个固定大小的槽位池[[16]](https://docs.sglang.io/docs/advanced_features/lora)。
 
@@ -186,7 +186,7 @@ S-LoRA 的统一分页和 Punica 的 SGMV 解决的是「多 adapter 能不能�
 
 代价有两条。CPU 端的权重要 pin 住才能异步拷，所以 --max-loaded-loras 不能超过 2 × mlpb[（lora_hook.py:63）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/lora_hook.py#L63)，不写这个参数直接启动失败；还在拷的 adapter 也算进 validate_lora_batch 的槽位里，加载期间它占着一个槽却没有请求在跑。冷 adapter 本身要多等一到几步才进 batch，换来的是热请求的 ITL 不被打断。
 
-## 2.11 vLLM 怎么做
+## 2.11 vLLM 的做法
 
 vLLM 的结构化输出后端可选 auto、xgrammar、guidance、outlines 和 lm-format-enforcer，auto 会按 schema 特性挑一个能处理的[[19]](https://docs.vllm.ai/en/latest/features/structured_outputs.html)[[20]](https://github.com/vllm-project/vllm/blob/a23fd9903418de0e1d3757bb23e2f1697eb066f3/vllm/v1/structured_output/__init__.py)。语法掩码在调度器里按批生成，和前向重叠。多 LoRA 这边，max_loras 默认 1，表示一个 batch 里同时生效的适配器数；max_lora_rank 默认 16，max_cpu_loras 控制 CPU 侧缓存几个，fully_sharded_loras 在 TP 下把 LoRA 计算也切开[[21]](https://docs.vllm.ai/en/latest/features/lora.html)。
 
@@ -263,7 +263,7 @@ gpt-oss-120b      201088       25136    201088        6.43MB       51.48MB
 
 第二张表是这一篇最重要的数。decode 一列从 bs 1 到 256 只涨了 5.7 倍，填 mask 的时间涨了 256 倍。JSON 语法在 bs 256 也只占一步的 26%，overlap 打开时完全藏得住；复杂 CFG 在 bs 64 已经占到 86%，bs 128 超过 100%，超出的部分会直接加在每一步上。所以「结构化输出开销很小」这句话要带条件：语法简单，或者 batch 不大。业务的语法到底是 40 µs 还是 200 µs，要在 4.7 节测。
 
-## 4.2 玩具语法：一个 token 怎么过 mask，怎么退回去
+## 4.2 玩具语法：token 过滤与回滚演示
 
 ```bash
 python3 struct_sim.py --scenario fsm
@@ -370,7 +370,7 @@ qwen3-8b / h100-sxm，ctx 2000，每步 ms（括号是相对无语法的增幅�
 
 左边四组条形是每步 ms：灰色无语法、蓝色 JSON 同步、红色 CFG 同步、橙色 CFG overlap，JSON overlap 和无语法一样所以没画。右边是 64 条请求里最慢那条等多久，红色是主干，绿色是假如有去重。
 
-## 4.5 LoRA 池吃掉多少 KV，csgmv 怎么切段
+## 4.5 LoRA 池的 KV 占用与 csgmv 切段
 
 ```bash
 python3 lora_sim.py
@@ -580,7 +580,7 @@ vLLM 那边多两条限制：`--max-lora-rank` 只能取 1、8、16、32、64、
 | --grammar-backend | xgrammar | 语法后端：xgrammar、outlines、llguidance、none | 复杂 CFG 加大 batch、填 mask 露出来时试 llguidance 的并行填充；完全不用结构化输出的服务设 none，但 strict thinking 会被拒 |
 | --enable-strict-thinking | 关 | 思考段屏蔽工具调用和结束 token，允许请求带 max_thinking_tokens | 要给思考段定预算时开，必须同时写 --reasoning-parser |
 | --reasoning-parser | 无 | 按模型取 think_end 序列，挂上 ReasonerGrammarBackend | 思考模型加结构化输出时必写，否则语法从第一个 token 就开始约束 |
-| --constrained-json-disable-any-whitespace / -max-whitespace-cnt | 关 / 无 | JSON 里允许多少空白 | 小模型在 JSON 里刷空格刷到 max_new_tokens 时开，xgrammar 用这个参数限个数 |
+| --constrained-json-disable-any-whitespace / -max-whitespace-cnt | 关、无 | JSON 里允许多少空白 | 小模型在 JSON 里刷空格刷到 max_new_tokens 时开，xgrammar 用这个参数限个数 |
 | --max-loras-per-batch | 8 | 一个 batch 里几种 adapter（含 base），也是池子的槽位数 | 每批平均用到的 adapter 数加几个余量；涨一倍池子涨一倍，先按 4.5 节算 KV 代价 |
 | --max-lora-rank | 从启动 adapter 推断 | 池子每个槽按多大 rank 开 | 动态加载必须显式写，取业务里最大的 rank；个别大 rank 的 adapter 单独部署 |
 | --lora-target-modules | 从启动 adapter 推断 | 池子给哪些模块开缓冲 | 动态加载必须显式写；只训了 attention 的就别写 all，MLP 占大头 |
@@ -614,7 +614,7 @@ vLLM 那边多两条限制：`--max-lora-rank` 只能取 1、8、16、32、64、
 
 > 💡 **踩过的坑**：**按平均思考长度定预算**。预算到了是硬截断，模型半句话被逼出 think_end，正文从一个没准备好的状态开始。后来在评测集上扫几档预算画正确率曲线，取曲线开始平的那一档。
 
-> 💡 **踩过的坑**：**我们让模型直接按 JSON 回答推理题**。格式全对不代表答案对，Speak Freely 和 DOMINO 都给了正确率下降的证据。现在思考模型让思考段自由、只约束正文；非思考模型在 schema 最前面放一个自由文本的推理字段。
+> 💡 **踩过的坑**：**我们让模型直接按 JSON 回答推理题**。格式全对时答案仍可能出错，Speak Freely 和 DOMINO 都给了正确率下降的证据。现在思考模型让思考段自由、只约束正文；非思考模型在 schema 最前面放一个自由文本的推理字段。
 
 > 💡 **踩过的坑**：**把 --max-lora-rank 按「以后可能用到」写大了**。池子按最大 rank 乘槽位数一次开好，rank 8 的 adapter 也占一个 rank 256 的槽。70B TP4 写 rank 256，LoRA 池吃掉八成 KV。后来按现有 adapter 的最大 rank 写，个别大 rank 的单独起实例。
 

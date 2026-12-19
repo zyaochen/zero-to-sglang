@@ -16,7 +16,7 @@
 
 **📎 与系列其他文档的分工**：请求怎么进调度进程、结果怎么回到客户端，见 [SGL-04｜原理｜请求旅程：从 HTTP 到流式返回](./04-request-path.md)。chunked_prefill_size 取多大、长 prompt 对 ITL 的冲击，留给 [SGL-06｜原理｜Chunked prefill：切块大小、mixed chunk 与 TTFT / ITL 的取舍](./06-chunked-prefill.md)。req_to_token 和 token_to_kv 两级池子怎么分配，留给 [SGL-07｜原理｜内存池与页表：req_to_token、token_to_kv 与 page size](./07-memory-pool.md)。radix 树的匹配、加锁、驱逐，留给 [SGL-08｜原理｜RadixAttention：基数树的匹配、插入、加锁与驱逐](./08-radix-attention.md)。这一篇的参数怎么和别的参数一起按顺序调，留给 [SGL-17｜实战｜参数调优手册：从日志倒推配置](./17-tuning.md)。
 
-# 第 1 章 问题：调度日志里的数字为什么对不上直觉
+# 第 1 章 问题：调度日志里的反直觉现象
 
 我们第一次盯 SGLang 的运行日志时，困惑几乎都落在调度器身上：
 
@@ -40,7 +40,7 @@
 
 # 第 2 章 原理：一轮循环、一个预算、一条锯齿
 
-## 2.1 一轮循环：prefill 优先，decode 兜底
+## 2.1 一轮循环：prefill 优先，decode 补位
 
 [scheduler.py:2029](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler.py#L2029) 的 event_loop_normal 每一轮做四件事：从 ZMQ 抽干新请求，选出这一步要跑的批，跑前向，处理结果。新请求经 [\_add_request_to_queue](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler.py#L3540) 校验优先级和队列上限（max_queued_requests，默认不限）后追加到 waiting 队尾，同时记下 wait_queue_entry_time，这个时间戳后面在优先级抢占里还会用到。
 
@@ -98,7 +98,7 @@ admit           = total_tokens < remaining_total
 | lof | max_new_tokens 从大到小 | 离线批量，想让长任务先占位 |
 | lpm | 在树里匹配到的前缀长度从长到短，带批内去重 | 大量请求共享长前缀、waiting 不太深 |
 | dfs-weight | 按 radix 树做 DFS，子树里等待请求越多越先走 | 前缀已经在树里、多分支共享 |
-| hrrn | 响应比：已等待的 prefill 量 / 自身未命中长度 | 想在 lpm 的命中和公平之间折中 |
+| hrrn | 响应比：已等待的 prefill 量除以自身未命中长度 | 想在 lpm 的命中和公平之间折中 |
 
 lpm 的思路来自 SGLang 论文：按 radix 树的 DFS 顺序处理请求，缓存够大时命中率最优，按最长前缀优先排序等价于 DFS 顺序[[3]](https://arxiv.org/abs/2312.07104)[[4]](https://www.lmsys.org/blog/2024-01-17-sglang/)。但把论文落到在线服务，有一个论文里不存在的问题：前缀要等这一批 prefill 算完、checkpoint 进树之后才看得见。同一组请求同时到达时，第一批里 8 条共享同一个 1024 token 前缀，彼此看不到对方，于是前缀被算 8 遍。
 
@@ -157,11 +157,11 @@ return available if available > 0 else chunk_limit
 
 remaining_total 小于等于 0 时，它照样拿一整块 chunk 往前算。道理在注释里：半截请求已经占着 KV，只有把 prompt 算完、生成完才能释放，卡住它只会让 KV 永远还不回来。截断的段不预留输出，最后一段才把 max_new_tokens 加进承诺。中间段不采样，TTFT 记在最后一段算完那一刻。切多大、切几段对 TTFT 和 ITL 的影响，SGL-06 专门做对比实验。
 
-## 2.6 优先级抢占：只在行数打满时发生
+## 2.6 优先级抢占：只在行数用满时发生
 
 --enable-priority-scheduling 打开后，fcfs 先按 priority 排再按到达顺序排，默认数值越大越优先（--schedule-low-priority-values-first 可以反过来），抢占默认随之打开（[scheduler.py:1472](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler.py#L1472)）。
 
-读 waiting 循环会发现，抢占只在一个地方被调用：本批条数加 running 已经达到可用行数、batch_is_full 被置真的时候。KV 不够返回 NO_TOKEN 时不会触发抢占，高优先级请求只是排在队首等。我们想让它在 KV 紧张时也能插队，办法是把 max_running_requests 设到 KV 撑得住的范围，让行数先于 KV 打满。
+读 waiting 循环会发现，抢占只在一个地方被调用：本批条数加 running 已经达到可用行数、batch_is_full 被置真的时候。KV 不够返回 NO_TOKEN 时不会触发抢占，高优先级请求只是排在队首等。我们想让它在 KV 紧张时也能插队，办法是把 max_running_requests 设到 KV 撑得住的范围，让行数先于 KV 用满。
 
 [preempt_to_schedule](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/schedule_policy.py#L1717) 的逻辑：
 
@@ -174,7 +174,7 @@ remaining_total 小于等于 0 时，它照样拿一整块 chunk 往前算。道
 
 跨实例的系统有更便宜的做法。Llumnix 在多个推理实例之间迁移请求的 KV，用迁移代替抢占重算，让高优先级请求在别的实例上腾出空间[[8]](https://arxiv.org/abs/2406.03243)。单实例的 SGLang 没有迁移这条路，抢占的成本最终由被抢的低优先级请求承担。
 
-## 2.7 vLLM 怎么做
+## 2.7 vLLM 的做法
 
 vLLM v1 的调度器不分 prefill 轮和 decode 轮，每一步只有一个 token 预算 max_num_batched_tokens 和一个行数上限 max_num_seqs。它先给 running 队列里的请求排上本步要算的 token，decode 天然排在前面，剩余预算再从 waiting 队列取新请求[[9]](https://github.com/vllm-project/vllm/blob/a23fd9903418de0e1d3757bb23e2f1697eb066f3/vllm/v1/core/sched/scheduler.py)。排序策略只有 fcfs 和 priority 两种。SGLang 的策略多得多，默认 fcfs，还有按前缀命中排序的 lpm、dfs-weight，以及本月新增的 shortest-prefill-first。
 
@@ -326,7 +326,7 @@ python3 sim_scheduler.py --workload random --num 400 --out 1024 --max-total-toke
 
 ## 5.1 动过的参数
 
-| 参数 / 环境变量 | 默认 | 管什么 | 什么时候动它 |
+| 参数或环境变量 | 默认 | 管什么 | 什么时候动它 |
 |-|-|-|-|
 | --schedule-policy | fcfs | waiting 的排序 | 共享长前缀且队列常在 128 以内时试 lpm；先用两种到达顺序压测 |
 | --schedule-conservativeness | 1.0 | ratio 初值和下限，即准入松紧 | usage 低于 0.9 且有排队时降到 0.3；retract 频繁时升到 1.3 |
@@ -352,7 +352,7 @@ python3 sim_scheduler.py --workload random --num 400 --out 1024 --max-total-toke
 
 > 💡 **踩过的坑**：把 dfs-weight 当成 lpm 的升级版。读了源码才发现，8fabf5e 里 dfs-weight 没有批内去重，前缀还没进树时它等同 fcfs。
 
-> 💡 **踩过的坑**：以为开了优先级调度，高优先级请求在 KV 紧张时也能插队。实际上抢占只在行数打满时触发，KV 不够只会让它排在队首等。需要强保证的那次，把 max_running_requests 收到了 KV 撑得住的范围。
+> 💡 **踩过的坑**：以为开了优先级调度，高优先级请求在 KV 紧张时也能插队。实际上抢占只在行数用满时触发，KV 不够只会让它排在队首等。需要强保证的那次，把 max_running_requests 收到了 KV 撑得住的范围。
 
 > 💡 **踩过的坑**：拿 token usage 高当扩容信号。后来想明白，usage 高于 0.9 说明 KV 用得充分，是健康的状态。现在扩容看 #queue-req 的趋势和 TTFT 的 SLO，官方文档给的经验是队列在 100 到 2000 之间算正常运转。
 
@@ -365,7 +365,7 @@ python3 sim_scheduler.py --workload random --num 400 --out 1024 --max-total-toke
 # 第 6 章：上线核对和下一步
 
 > 📌 **上线前逐条核对**
-> - 讲得清一轮循环的顺序：stash chunked、合并上轮 prefill、filter、prefill 优先、decode 兜底
+> - 讲得清一轮循环的顺序：stash chunked、合并上轮 prefill、filter、prefill 优先，无 prefill 时跑 decode
 > - 能用 remaining_total = 空闲 + 可驱逐 − 承诺 算出某条请求为什么没进来
 > - 确认过新请求的输出预留按 min(max_new_tokens, 4096) 全额计，查过客户端的 max_tokens
 > - 确认过碰到第一个 NO_TOKEN 就收工，也弄清了队首阻塞和 batch_is_full 的作用
@@ -375,7 +375,7 @@ python3 sim_scheduler.py --workload random --num 400 --out 1024 --max-total-toke
 > - 开优先级调度时，同时配了 max_running_requests 和 --retraction-policy priority
 > - 监控里有 ITL 长尾，用来发现 retract 和抢占造成的流式停顿
 
-> 🔑 **学到的**：调度器每一轮先试 prefill，凑不出来才 decode。准入只看 remaining_total：空闲加可驱逐，减去在跑请求的剩余输出乘 ratio 和本批已收请求的输入加全额输出预留；KV 承诺、chunk、max_prefill_tokens、行数四个预算任一用完就封口，第一个 NO_TOKEN 就停。默认 fcfs，lpm 靠阈值 32 的批内去重提升共享前缀的命中，队列超过 128 条时退回 fcfs，dfs-weight 没有去重。ratio 从 0.7 × conservativeness 起步，600 步线性降到 0.14 倍，KV 不够时按输出最少先退的顺序 retract，KV 还池不进树，ratio 按实际消耗重估，形成锯齿。chunked 续跑段总能往前走。优先级抢占只在行数打满时触发，被抢请求的代价取决于它的前缀还在不在树里。
+> 🔑 **学到的**：调度器每一轮先试 prefill，凑不出来才 decode。准入只看 remaining_total：空闲加可驱逐，减去在跑请求的剩余输出乘 ratio 和本批已收请求的输入加全额输出预留；KV 承诺、chunk、max_prefill_tokens、行数四个预算任一用完就封口，第一个 NO_TOKEN 就停。默认 fcfs，lpm 靠阈值 32 的批内去重提升共享前缀的命中，队列超过 128 条时退回 fcfs，dfs-weight 没有去重。ratio 从 0.7 × conservativeness 起步，600 步线性降到 0.14 倍，KV 不够时按输出最少先退的顺序 retract，KV 还池不进树，ratio 按实际消耗重估，形成锯齿。chunked 续跑段总能往前走。优先级抢占只在行数用满时触发，被抢请求的代价取决于它的前缀还在不在树里。
 
 下一步：[SGL-06｜原理｜Chunked prefill：切块大小、mixed chunk 与 TTFT / ITL 的取舍](./06-chunked-prefill.md) 专讲 chunked prefill。本篇里 rem_chunk_tokens 一直被当作给定的数，下一篇要回答它该取多大：长 prompt 怎么在 prefill 的那一拍里拖慢所有 decode，切块大小怎么在 TTFT 和 ITL 之间换，Sarathi 和 DeepSpeed-FastGen 各给了什么答案。
 

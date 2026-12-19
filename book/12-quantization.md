@@ -56,7 +56,7 @@
 | INT4 的 decode 加速为什么随 batch 掉 | 2.11、4.13 |
 | 给一个模型和一组卡，该选哪种格式 | 2.12 |
 
-# 第 2 章 原理：误差从哪来，SGLang 怎么选 kernel
+# 第 2 章 原理：量化误差来源与 SGLang 的 kernel 选择
 
 ## 2.1 三种小浮点：格点按指数分布
 
@@ -66,7 +66,7 @@ FP8 有两种编码。E4M3 是 4 位指数、3 位尾数，去掉了无穷大，
 
 E2M1 是 4 bit 浮点，非负值只有 0、0.5、1、1.5、2、3、4、6 八个。它单独拿来存权重没法用，只能配小块缩放：每 16 或 32 个元素共享一个 scale，块内的数先除以 scale 再舍入到这 8 个格点上。块越小，scale 越贴近这一小段数的范围，误差越低，代价是 scale 本身占的位宽。这就是 MX 格式和 NVFP4 的思路[[3]](https://arxiv.org/abs/2310.10537)[[4]](https://developer.nvidia.com/blog/introducing-nvfp4-for-efficient-and-accurate-low-precision-inference/)，2.6 节展开。
 
-## 2.2 粒度和离群值：为什么 INT8 逐张量不能用
+## 2.2 粒度和离群值：INT8 逐张量失效的原因
 
 LLM.int8() 发现，模型规模到 6.7B 左右以后，隐藏状态里会系统性地出现少数幅度极大的特征维，这些维度在几乎所有层、所有 token 上都大[[5]](https://arxiv.org/abs/2208.07339)。对 INT8 逐张量量化来说这是灾难：scale 由最大值决定，离群维把 scale 拉大几十倍，普通维只剩两三个有效 bit。LLM.int8() 的办法是混合精度分解，离群维用 FP16 乘，其余 99.9% 用 INT8 乘。这条路精度好，但速度不行，后来的工作基本都在想怎么不拆矩阵也能扛住离群值。
 
@@ -174,7 +174,7 @@ AIME25 上 Qwen3-235B 从 .773 掉到 .600，DeepSeek-R1 从 .507 掉到 .400，
 
 H100 SXM 的带宽是 3.35 TB/s，BF16 稠密算力约 989 TFLOPS[[17]](https://www.nvidia.com/en-us/data-center/h100/)，INT4 拐点约 76。过了拐点 W4A16 的加速比一路降到 1，因为计算还是 BF16。W8A8 FP8 不一样，计算也在 FP8 Tensor Core 上，峰值翻倍，大 batch 也保持 2 倍。端到端还要再打折：权重量化不压 KV，batch 越大 KV 读取占比越高。Llama-3.1-8B 在 A10 上，W4A16 的端到端加速从 batch 1 的 3.1 倍降到 batch 64 的 1.47 倍。
 
-## 2.12 怎么选
+## 2.12 量化格式选型
 
 把前面几节压成一张表。前提是已经有对应的 checkpoint；没有的话，FP8 可以在线量化，INT4 和 FP4 要离线量。
 
@@ -189,7 +189,7 @@ H100 SXM 的带宽是 3.35 TB/s，BF16 稠密算力约 989 TFLOPS[[17]](https://
 | 小模型，KV 是瓶颈 | 权重保持 BF16 或 FP8，KV 用 FP8 | 权重量化省得有限，KV 量化直接翻倍 |
 | 长推理（数学、代码、Agent） | KV 最低到 FP8，不上 FP4 | FP4 KV 在 AIME / GPQA 上掉 10 到 40 个点 |
 
-## 2.13 vLLM 怎么做
+## 2.13 vLLM 的做法
 
 权重量化这一侧，两边加载的格式基本相同：compressed-tensors、ModelOpt、AWQ、GPTQ、FP8 等主流 checkpoint 都能直接读[[18]](https://docs.vllm.ai/en/latest/features/quantization/)。差别在 KV 量化。vLLM 用 --kv-cache-dtype fp8 开 FP8 KV，没有校准数据时缩放因子默认 1.0；要按注意力头单独缩放，需要 FlashAttention 后端加 llm-compressor 产出的校准结果[[19]](https://docs.vllm.ai/en/latest/features/quantization/quantized_kvcache.html)。kv_cache_dtype_skip_layers 可以让个别层保持高精度。
 
@@ -198,7 +198,7 @@ H100 SXM 的带宽是 3.35 TB/s，BF16 稠密算力约 989 TFLOPS[[17]](https://
 | 维度 | SGLang | vLLM | 差异的代价 |
 |-|-|-|-|
 | 权重格式 | compressed-tensors、ModelOpt、AWQ、GPTQ 等 | 同类格式 | 迁移时 checkpoint 基本可复用 |
-| KV 精度 | fp8 系列、nvfp4 | fp8 系列，部分平台更低比特 | nvfp4 省容量，Prefill 不一定快 |
+| KV 精度 | fp8 系列、nvfp4 | fp8 系列，部分平台更低比特 | nvfp4 省容量，Prefill 可能更慢 |
 | KV 缩放 | 读 checkpoint 中的 scale | 默认 1.0，按头缩放需 llm-compressor | 无校准时精度风险两边都在 |
 | 跳过层 | 按模型配置 | kv_cache_dtype_skip_layers | 敏感层要单独验证 |
 
@@ -224,10 +224,10 @@ H100 SXM 的带宽是 3.35 TB/s，BF16 稠密算力约 989 TFLOPS[[17]](https://
 | 12 | [layers/quantization/marlin_utils.py:68](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/quantization/marlin_utils.py#L68) | Marlin 支持的类型。:104 group 检查。:161 切完 TP 后的形状检查 |
 | 13 | [layers/quantization/fp8.py:268](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/quantization/fp8.py#L268) | Fp8Config：ignored_layers 和 SGLANG_FP8_IGNORED_LAYERS；:188 激活方案 |
 | 14 | [fp8.py:508](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/quantization/fp8.py#L508) | Fp8LinearMethod：CUTLASS 能否用、是否走 Marlin、块量化选哪个 GEMM |
-| 15 | [fp8.py:1142](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/quantization/fp8.py#L1142) | process_weights_after_loading：逐通道 / 逐张量、在线量化、SM120 重量化 |
+| 15 | [fp8.py:1142](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/quantization/fp8.py#L1142) | process_weights_after_loading：逐通道或逐张量、在线量化、SM120 重量化 |
 | 16 | [layers/quantization/fp8_utils.py:1170](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/quantization/fp8_utils.py#L1170) | 块量化 GEMM 的 auto 选择顺序。:1207 SM120 定 cutlass。:2852 块形状检查。:2794 Marlin 自动启用 |
 | 17 | [mem_cache/kv_cache_dtype.py:34](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/kv_cache_dtype.py#L34) | --kv-cache-dtype 解析成 torch dtype |
-| 18 | [layers/quantization/kv_cache.py:52](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/quantization/kv_cache.py#L52) | k_scale / v_scale 的兜底和 fnuz 乘 2 |
+| 18 | [layers/quantization/kv_cache.py:52](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/quantization/kv_cache.py#L52) | k_scale / v_scale 的默认值处理和 fnuz 乘 2 |
 
 读一个量化方法，从它的 Config 类进去：get_name 是注册名，get_min_capability 和 get_supported_act_dtypes 是第 5、6 关的输入，override_quantization_method 是第 2 关，get_quant_method 按层类型返回 LinearMethod 或 MoEMethod。
 
@@ -450,7 +450,7 @@ BF16 模型 + --quantization fp8（在线量化）
 
 L40S 是 sm89，有 FP8 Tensor Core，但块量化 GEMM 不在 DeepGEMM 的支持范围里，落到 Triton。H100 没装 DeepGEMM（或 CUDA 低于 12.9）时也会落到 Triton，性能差距明显，启动日志里要确认。我们在 Hopper 上对比 Marlin W8A16 时，设的是 SGLANG_FORCE_FP8_MARLIN=1。
 
-## 4.9 KV dtype 和 scale 兜底
+## 4.9 KV dtype 和 scale 默认值
 
 ```bash
 python3 resolve_sim.py --scenario kv
@@ -472,7 +472,7 @@ k_scale / v_scale 兜底（-1 表示 checkpoint 里没有）
   载入 k=0.12  v=0.08  ROCm fnuz -> 实际用 (0.24, 0.16)
 ```
 
-两个容易忽略的点。auto 不一定是 BF16：checkpoint 的量化配置里写了 kv_cache_quant_algo 为 FP8 时，不加参数也会用 FP8 KV。MI300X 上写 fp8_e5m2 拿到的其实是 e4m3fnuz，两种写法没区别。
+两个容易忽略的点。auto 可能解析成 FP8 而非 BF16：checkpoint 的量化配置里写了 kv_cache_quant_algo 为 FP8 时，不加参数也会用 FP8 KV。MI300X 上写 fp8_e5m2 拿到的其实是 e4m3fnuz，两种写法没区别。
 
 ## 4.10 FP8 和 FP4 KV 对注意力输出的影响
 
