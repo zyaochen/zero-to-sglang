@@ -1,0 +1,39 @@
+{
+  "type": "compare",
+  "title": "SGLang Router 集中式近似树与 vLLM llm-d EPP 打分器的取舍",
+  "subtitle": "两套多实例前缀路由架构在状态来源、一致性模型与 K8s 生态集成上的工程对照",
+  "source": "来源：sgl-router 与 Gateway API Inference Extension / llm-d 设计对照",
+  "cards": [
+    {
+      "title": "SGLang Router（sgl-router）",
+      "subtitle": "Rust 单层代理 + 近似 Radix 树",
+      "id": "①",
+      "icon": "✓",
+      "primary": true,
+      "tone": "main",
+      "verdict": "零 Worker 轮询低延迟",
+      "rows": [
+        ["缓存视图", "Router 本地近似 Radix 树"],
+        ["切道机制", {"v": "双阈值（abs + rel）直接切车道", "tone": "good"}],
+        ["额外通信", "无需 KV 事件总线即可起步"],
+        ["PD 分离", "内置 P 池与 D 池独立路由"],
+        ["一致性风险", "驱动 Worker 驱逐后影子树会短暂漂移"]
+      ]
+    },
+    {
+      "title": "vLLM + llm-d（Gateway API EPP）",
+      "subtitle": "K8s Endpoint Picker + 插件化打分",
+      "id": "②",
+      "icon": "✓",
+      "tone": "contrast",
+      "verdict": "云原生多目标加权灵活",
+      "rows": [
+        ["缓存视图", "KV Events 推送 + 实时指标拉取"],
+        ["切道机制", "多插件连续加权打分（Scorer）"],
+        ["额外通信", "依赖 ZeroMQ / NATS 同步块事件"],
+        ["PD 分离", "EPP 编排 Prefill/Decode Pod 选路"],
+        ["一致性优势", {"v": "驱逐与换页事件可近实时反馈", "tone": "good"}]
+      ]
+    }
+  ]
+}

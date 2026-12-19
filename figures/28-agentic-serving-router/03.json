@@ -1,0 +1,35 @@
+{
+  "type": "flow",
+  "title": "工具停顿期 KV 先下沉到主机 HiCache 再按需热回拉",
+  "subtitle": "外部工具调用暂停 2 到 5 秒时，不锁死 GPU 显存，由路由器亲和与主机内存共同保住前缀",
+  "source": "来源：SGLang HiCache 与 sgl-router 协同路径整理",
+  "numbered": true,
+  "steps": [
+    {
+      "title": "第 1 轮推理完成",
+      "lines": ["KV 驻留 Worker GPU", "Router 记录影子前缀"],
+      "metric": "0 ms 停顿",
+      "tone": "main"
+    },
+    {
+      "title": "工具停顿下沉",
+      "lines": ["GPU 按 LRU 逐出叶子", "异步 DMA 写入 Host RAM"],
+      "metric": "2–5 s",
+      "tone": "contrast"
+    },
+    {
+      "title": "携带观察回流",
+      "lines": ["Router 近似树命中原节点", "绕开无状态随机打散"],
+      "metric": "< 1 ms",
+      "tone": "good"
+    },
+    {
+      "title": "PCIe 热回拉",
+      "lines": ["仅重算新增观察 token", "64K 上下文快 12.2 倍"],
+      "metric": "1.1 ms/1K",
+      "tone": "good",
+      "emph": true
+    }
+  ],
+  "labels": ["释放显存锁", "原会话返回", "命中 HiCache"]
+}

@@ -1,0 +1,14 @@
+{
+  "type": "table",
+  "title": "16 张 1080p 图像可吃掉 10 GiB 瞬时显存并压低静态占比",
+  "subtitle": "四款代表 VLM 在单批 16 张 1920×1080 图像下的 ViT 突发、推荐 mem-fraction 与混合 GDN 状态比",
+  "source": "来源：27-multimodal-vlm/sim_vlm_radix.py --scenario budget",
+  "columns": ["模型与卡型", "KV 单价", "ViT 突发", "推荐占比", "KV 容量", "GDN 1K 到 6K"],
+  "rows": [
+    ["Qwen2.5-VL-7B (1×H100)", "56.0 KiB/t", "4.03 GiB", "0.86", "974,736", "全注意"],
+    ["Qwen3.8-27B FP8 (1×H100)", "64.0 KiB/t", "3.66 GiB", "0.86", "586,576", "0.82 降至 0.14"],
+    ["Qwen4-35B-A3B FP8 (H200)", "20.3 KiB/t", "3.66 GiB", "0.88", "2,741,568", "1.55 降至 0.26"],
+    ["InternVL3-78B (TP4 H100)", "80.0 KiB/t", {"text": "10.04 GiB", "tone": "risk"}, {"text": "0.78", "tone": "risk"}, "250,560", "全注意"]
+  ],
+  "highlight_row": 3
+}

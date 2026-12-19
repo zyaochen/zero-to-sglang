@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 420" width="1200" height="420">
+<rect x="0" y="0" width="1200" height="420" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">内容哈希占位符让文本与图像共用一棵按页索引的 Radix 树</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">page_size=16 时子节点按首页元组索引，避免不同图像在 vision_start 冲突</text>
+<rect x="40" y="227.6" width="168.8" height="59" rx="8" fill="#E1EAFF" stroke="#3370FF" stroke-width="2" data-role="node"/>
+<text x="124.4" y="252.5" font-size="14" fill="#245BDB" font-weight="bold" text-anchor="middle">Root（lock=1）</text>
+<text x="124.4" y="272.2" font-size="12" fill="#646A73" text-anchor="middle">统一文本与图像前缀树</text>
+<polyline points="208.8,257.1 265.2,257.1" fill="none" stroke="#C9CDD4" stroke-width="1.5"/>
+<polyline points="265.2,257.1 321.6,257.1" fill="none" stroke="#C9CDD4" stroke-width="1.5"/>
+<rect x="321.6" y="227.6" width="180.4" height="59" rx="8" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1" data-role="node"/>
+<text x="411.8" y="252.5" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">System Prompt</text>
+<text x="411.8" y="272.2" font-size="12" fill="#646A73" text-anchor="middle">128 tok（8 页，共享）</text>
+<polyline points="501.9,257.1 558.3,257.1" fill="none" stroke="#C9CDD4" stroke-width="1.5"/>
+<polyline points="558.3,203.8 558.3,310.3" fill="none" stroke="#C9CDD4" stroke-width="1.5"/>
+<polyline points="558.3,203.8 614.7,203.8" fill="none" stroke="#C9CDD4" stroke-width="1.5"/>
+<rect x="614.7" y="174.3" width="224.5" height="59" rx="8" fill="#E4FAE1" stroke="#34C724" stroke-width="2" data-role="node"/>
+<text x="726.9" y="199.2" font-size="14" fill="#2EA121" font-weight="bold" text-anchor="middle">图像 A（pad_value A）</text>
+<text x="726.9" y="219" font-size="12" fill="#646A73" text-anchor="middle">1196 tok · lock_ref=2</text>
+<polyline points="839.1,203.8 895.5,203.8" fill="none" stroke="#C9CDD4" stroke-width="1.5"/>
+<polyline points="895.5,168.3 895.5,239.3" fill="none" stroke="#C9CDD4" stroke-width="1.5"/>
+<polyline points="895.5,168.3 951.9,168.3" fill="none" stroke="#C9CDD4" stroke-width="1.5"/>
+<rect x="951.9" y="138.8" width="208.1" height="59" rx="8" fill="#FFFFFF" stroke="#8EE085" stroke-width="1" data-role="node"/>
+<text x="1055.9" y="163.7" font-size="14" fill="#1F2329" text-anchor="middle">追问 1（URL sig=1）</text>
+<text x="1055.9" y="183.5" font-size="12" fill="#646A73" text-anchor="middle">已缓存 64 tok</text>
+<polyline points="895.5,239.3 951.9,239.3" fill="none" stroke="#C9CDD4" stroke-width="1.5"/>
+<rect x="951.9" y="209.8" width="208.1" height="59" rx="8" fill="#FFFFFF" stroke="#8EE085" stroke-width="1" data-role="node"/>
+<text x="1055.9" y="234.7" font-size="14" fill="#1F2329" text-anchor="middle">追问 2（URL sig=2）</text>
+<text x="1055.9" y="254.5" font-size="12" fill="#646A73" text-anchor="middle">复用图像 A 1183 tok</text>
+<polyline points="558.3,310.3 614.7,310.3" fill="none" stroke="#C9CDD4" stroke-width="1.5"/>
+<rect x="614.7" y="280.8" width="224.5" height="59" rx="8" fill="#FFF5EB" stroke="#FFBA6B" stroke-width="1" data-role="node"/>
+<text x="726.9" y="305.7" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">图像 B（pad_value B）</text>
+<text x="726.9" y="325.5" font-size="12" fill="#646A73" text-anchor="middle">首页元组独立 · lock_ref=0</text>
+<polyline points="839.1,310.3 895.5,310.3" fill="none" stroke="#C9CDD4" stroke-width="1.5"/>
+<polyline points="895.5,310.3 951.9,310.3" fill="none" stroke="#C9CDD4" stroke-width="1.5"/>
+<rect x="951.9" y="280.8" width="208.1" height="59" rx="8" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1" data-role="node"/>
+<text x="1055.9" y="305.7" font-size="14" fill="#1F2329" text-anchor="middle">独立请求 3</text>
+<text x="1055.9" y="325.5" font-size="12" fill="#646A73" text-anchor="middle">仅共享系统提示 128 tok</text>
+<text x="40" y="396" font-size="12" fill="#646A73" data-role="source">来源：27-multimodal-vlm/sim_vlm_radix.py 树结构建模</text>
+</svg>

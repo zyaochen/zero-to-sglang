@@ -1,0 +1,14 @@
+{
+  "type": "table",
+  "title": "双阈值路由保住 75% 命中率并把 P99 从 2740 ms 压到 62.5 ms",
+  "subtitle": "8 Worker 集群回放含热点共享仓、4 路分支扇出与工具停顿的 Agent 流量（共 336 条请求）",
+  "source": "来源：28-agentic-serving-router/sim_sgl_router.py --scenario router",
+  "columns": ["路由策略", "总命中率", "HiCache 命中", "TTFT P50", "TTFT P99", "峰值队列"],
+  "rows": [
+    ["Random 随机轮询", "41.2%", "4.3%", "28.5 ms", "204.3 ms", "28"],
+    ["Shortest-Queue 最短队列", "44.3%", "5.3%", "24.9 ms", "64.4 ms", "16"],
+    ["Pure Cache-Aware 纯亲和", "79.0%", "4.1%", "21.2 ms", {"text": "2740.1 ms", "tone": "risk"}, {"text": "118", "tone": "risk"}],
+    ["Dual-Threshold 双阈值 Radix", {"text": "75.0%", "tone": "good"}, {"text": "11.2%", "tone": "good"}, {"text": "11.3 ms", "tone": "good"}, {"text": "62.5 ms", "tone": "good"}, "21"]
+  ],
+  "highlight_row": 3
+}

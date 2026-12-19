@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 420" width="1200" height="420">
+<rect x="0" y="0" width="1200" height="420" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">16 张 1080p 图像可吃掉 10 GiB 瞬时显存并压低静态占比</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">四款代表 VLM 在单批 16 张 1920×1080 图像下的 ViT 突发、推荐 mem-fraction 与混合 GDN 状态比</text>
+<rect x="40" y="134.4" width="1120" height="212" rx="12" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1" data-role="table"/>
+<rect x="41" y="135.4" width="1118" height="43" rx="11" fill="#F5F6F7"/>
+<rect x="41" y="166.4" width="1118" height="12" fill="#F5F6F7"/>
+<rect x="41" y="304.4" width="1118" height="41" rx="11" fill="#F0FBEF"/>
+<rect x="41" y="304.4" width="11" height="11" fill="#F0FBEF"/>
+<rect x="1148" y="304.4" width="11" height="11" fill="#F0FBEF"/>
+<line x1="40" y1="178.4" x2="1160" y2="178.4" stroke="#DEE0E3" stroke-width="1"/>
+<line x1="41" y1="220.4" x2="1159" y2="220.4" stroke="#EFF0F1" stroke-width="1"/>
+<line x1="41" y1="262.4" x2="1159" y2="262.4" stroke="#EFF0F1" stroke-width="1"/>
+<line x1="41" y1="304.4" x2="1159" y2="304.4" stroke="#EFF0F1" stroke-width="1"/>
+<line x1="41" y1="304.4" x2="1159" y2="304.4" stroke="#8EE085" stroke-width="1"/>
+<rect x="40" y="134.4" width="1120" height="212" rx="12" fill="none" stroke="#DEE0E3" stroke-width="1"/>
+<text x="58" y="161.4" font-size="14" fill="#1F2329" font-weight="bold">模型与卡型</text>
+<text x="443" y="161.4" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">KV 单价</text>
+<text x="601.4" y="161.4" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">ViT 突发</text>
+<text x="746.5" y="161.4" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">推荐占比</text>
+<text x="892.8" y="161.4" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">KV 容量</text>
+<text x="988.7" y="161.4" font-size="14" fill="#1F2329" font-weight="bold">GDN 1K 到 6K</text>
+<text x="58" y="204.3" font-size="14" fill="#1F2329">Qwen2.5-VL-7B (1×H100)</text>
+<text x="443" y="204.3" font-size="14" fill="#1F2329" text-anchor="middle">56.0 KiB/t</text>
+<text x="601.4" y="204.3" font-size="14" fill="#1F2329" text-anchor="middle">4.03 GiB</text>
+<text x="746.5" y="204.3" font-size="14" fill="#1F2329" text-anchor="middle">0.86</text>
+<text x="892.8" y="204.3" font-size="14" fill="#1F2329" text-anchor="middle">974,736</text>
+<text x="988.7" y="204.3" font-size="14" fill="#1F2329">全注意</text>
+<text x="58" y="246.3" font-size="14" fill="#1F2329">Qwen3.8-27B FP8 (1×H100)</text>
+<text x="443" y="246.3" font-size="14" fill="#1F2329" text-anchor="middle">64.0 KiB/t</text>
+<text x="601.4" y="246.3" font-size="14" fill="#1F2329" text-anchor="middle">3.66 GiB</text>
+<text x="746.5" y="246.3" font-size="14" fill="#1F2329" text-anchor="middle">0.86</text>
+<text x="892.8" y="246.3" font-size="14" fill="#1F2329" text-anchor="middle">586,576</text>
+<text x="988.7" y="246.3" font-size="14" fill="#1F2329">0.82 降至 0.14</text>
+<text x="58" y="288.3" font-size="14" fill="#1F2329">Qwen4-35B-A3B FP8 (H200)</text>
+<text x="443" y="288.3" font-size="14" fill="#1F2329" text-anchor="middle">20.3 KiB/t</text>
+<text x="601.4" y="288.3" font-size="14" fill="#1F2329" text-anchor="middle">3.66 GiB</text>
+<text x="746.5" y="288.3" font-size="14" fill="#1F2329" text-anchor="middle">0.88</text>
+<text x="892.8" y="288.3" font-size="14" fill="#1F2329" text-anchor="middle">2,741,568</text>
+<text x="988.7" y="288.3" font-size="14" fill="#1F2329">1.55 降至 0.26</text>
+<text x="58" y="330.3" font-size="14" fill="#2EA121" font-weight="bold">InternVL3-78B (TP4 H100)</text>
+<text x="443" y="330.3" font-size="14" fill="#2EA121" font-weight="bold" text-anchor="middle">80.0 KiB/t</text>
+<text x="601.4" y="330.3" font-size="14" fill="#D83931" font-weight="bold" text-anchor="middle">10.04 GiB</text>
+<text x="746.5" y="330.3" font-size="14" fill="#D83931" font-weight="bold" text-anchor="middle">0.78</text>
+<text x="892.8" y="330.3" font-size="14" fill="#2EA121" font-weight="bold" text-anchor="middle">250,560</text>
+<text x="988.7" y="330.3" font-size="14" fill="#2EA121" font-weight="bold">全注意</text>
+<text x="40" y="396" font-size="12" fill="#646A73" data-role="source">来源：27-multimodal-vlm/sim_vlm_radix.py --scenario budget</text>
+</svg>

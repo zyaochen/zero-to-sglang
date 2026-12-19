@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 556" width="1200" height="556">
+<rect x="0" y="0" width="1200" height="556" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">SGLang 内容哈希树与 vLLM V1 满块链式哈希的分工取舍</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">两套主流引擎在多模态前缀复用、编码器缓存和驱逐策略上的实现对照</text>
+<rect x="40" y="128" width="548" height="364" rx="12" fill="#F0F4FF" stroke="#C9CDD4" stroke-width="1.5" data-role="card"/>
+<rect x="52" y="127" width="524" height="3" rx="1.5" fill="#3370FF" data-role="colorline"/>
+<circle cx="71" cy="157" r="11" fill="#FFFFFF" stroke="#3370FF" stroke-width="2" data-role="card-id"/>
+<text x="71" y="162" font-size="13" fill="#245BDB" font-weight="bold" text-anchor="middle">①</text>
+<text x="90" y="168.5" font-size="20" fill="#245BDB" font-weight="bold" data-role="card-title">✓ SGLang（RadixCache + pad_value）</text>
+<rect x="90" y="181" width="123.8" height="24" rx="12" fill="#E1EAFF" stroke="#82A7FC" stroke-width="1" data-role="pill"/>
+<text x="151.9" y="197.2" font-size="12" fill="#245BDB" text-anchor="middle" data-role="pill">前缀复用原生一体</text>
+<text x="90" y="223.6" font-size="13" fill="#646A73">统一前缀树管理文本与图像</text>
+<line x1="60" y1="276" x2="568" y2="276" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="310" font-size="14" fill="#646A73">图像键</text>
+<text x="568" y="310" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">像素内容 SHA-256 负整数占位</text>
+<line x1="60" y1="324" x2="568" y2="324" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="348" font-size="14" fill="#646A73">树结构</text>
+<text x="568" y="348" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">按页索引 Radix 树，动态分裂</text>
+<line x1="60" y1="362" x2="568" y2="362" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="386" font-size="14" fill="#646A73">跨 URL 复用</text>
+<rect x="330.3" y="371" width="237.7" height="24" rx="8" fill="#F0FBEF" stroke="#8EE085" stroke-width="1" data-role="value-chip"/>
+<text x="560" y="386" font-size="14" fill="#2EA121" font-weight="bold" text-anchor="end">支持（无视签名与 base64）</text>
+<line x1="60" y1="400" x2="568" y2="400" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="424" font-size="14" fill="#646A73">编码器缓存</text>
+<text x="568" y="424" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">mm_embedding_cache 辅助</text>
+<line x1="60" y1="438" x2="568" y2="438" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="462" font-size="14" fill="#646A73">调度联动</text>
+<text x="568" y="462" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">LPM 排序直接聚合共享图像请求</text>
+<rect x="612" y="128" width="548" height="364" rx="12" fill="#FFF5EB" stroke="#C9CDD4" stroke-width="1.5" data-role="card"/>
+<circle cx="643" cy="157" r="11" fill="#FFFFFF" stroke="#FF8800" stroke-width="2" data-role="card-id"/>
+<text x="643" y="162" font-size="13" fill="#D46B08" font-weight="bold" text-anchor="middle">②</text>
+<text x="662" y="168.5" font-size="20" fill="#D46B08" font-weight="bold" data-role="card-title">✓ vLLM V1（链式块哈希 +</text>
+<text x="662" y="199.5" font-size="20" fill="#D46B08" font-weight="bold" data-role="card-title">EncoderCache）</text>
+<rect x="662" y="212" width="123.8" height="24" rx="12" fill="#FFF1E0" stroke="#FFBA6B" stroke-width="1" data-role="pill"/>
+<text x="723.9" y="228.2" font-size="12" fill="#D46B08" text-anchor="middle" data-role="pill">无序多图复用更稳</text>
+<text x="662" y="254.6" font-size="13" fill="#646A73">KV 块哈希与视觉编码缓存解耦</text>
+<line x1="632" y1="276" x2="1140" y2="276" stroke="#EFF0F1" stroke-width="1"/>
+<text x="632" y="310" font-size="14" fill="#646A73">图像键</text>
+<text x="1140" y="310" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">多模态哈希混入块链式哈希</text>
+<line x1="632" y1="324" x2="1140" y2="324" stroke="#EFF0F1" stroke-width="1"/>
+<text x="632" y="348" font-size="14" fill="#646A73">树结构</text>
+<text x="1140" y="348" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">固定块大小哈希表（BlockPool）</text>
+<line x1="632" y1="362" x2="1140" y2="362" stroke="#EFF0F1" stroke-width="1"/>
+<text x="632" y="386" font-size="14" fill="#646A73">独立编码缓存</text>
+<rect x="846.4" y="371" width="293.6" height="24" rx="8" fill="#F0FBEF" stroke="#8EE085" stroke-width="1" data-role="value-chip"/>
+<text x="1132" y="386" font-size="14" fill="#2EA121" font-weight="bold" text-anchor="end">EncoderCacheManager 预算管理</text>
+<line x1="632" y1="400" x2="1140" y2="400" stroke="#EFF0F1" stroke-width="1"/>
+<text x="632" y="424" font-size="14" fill="#646A73">跨序复用</text>
+<text x="1140" y="424" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">图像位置变动仍可命中编码缓存</text>
+<line x1="632" y1="438" x2="1140" y2="438" stroke="#EFF0F1" stroke-width="1"/>
+<text x="632" y="462" font-size="14" fill="#646A73">调度联动</text>
+<text x="1140" y="462" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">编码预算与 Prefill token 预算双限</text>
+<text x="40" y="532" font-size="12" fill="#646A73" data-role="source">来源：SGLang v1.0.0 与 vLLM V1 源码对照整理</text>
+</svg>

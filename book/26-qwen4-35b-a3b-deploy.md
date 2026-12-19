@@ -768,4 +768,4 @@ python3 plan.py --cookbook
 
 ---
 
-[在 Colab 里跑本章 CPU 练习](https://colab.research.google.com/github/zyaochen/zero-to-sglang/blob/main/colab/26-qwen4-35b-a3b-deploy.ipynb) · 上一章：[SGL-25｜专题｜Embedding 与 Rerank 服务：只有 prefill 的引擎怎么配](./25-embedding-rerank.md) · [目录](./README.md)
+[在 Colab 里跑本章 CPU 练习](https://colab.research.google.com/github/zyaochen/zero-to-sglang/blob/main/colab/26-qwen4-35b-a3b-deploy.ipynb) · 上一章：[SGL-25｜专题｜Embedding 与 Rerank 服务：只有 prefill 的引擎怎么配](./25-embedding-rerank.md) · [目录](./README.md) · [下一章](./27-multimodal-vlm.md)

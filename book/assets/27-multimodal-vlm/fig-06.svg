@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 468" width="1200" height="468">
+<rect x="0" y="0" width="1200" height="468" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">三类视觉业务里内容哈希比纯 URL 缓存再提 27 到 34 个百分点</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">120K KV 池（page_size=16）下三种缓存模式的视觉 token 命中率对比（%）</text>
+<rect x="167.9" y="130" width="12" height="12" rx="3" fill="#BBBFC4"/>
+<text x="185.9" y="141" font-size="13" fill="#646A73">无缓存</text>
+<rect x="257.2" y="130" width="12" height="12" rx="3" fill="#FF8800"/>
+<text x="275.2" y="141" font-size="13" fill="#646A73">纯 URL 缓存</text>
+<rect x="380.9" y="130" width="12" height="12" rx="3" fill="#3370FF"/>
+<text x="398.9" y="141" font-size="13" fill="#646A73">Radix 内容哈希</text>
+<text x="153.9" y="198.9" font-size="14" fill="#1F2329" text-anchor="end">多轮看图追问</text>
+<rect x="167.9" y="160" width="992.1" height="20" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="167.9" y="160" width="4" height="20" rx="4" fill="#BBBFC4" data-role="bar"/>
+<text x="179.9" y="174.5" font-size="13" fill="#646A73">0%</text>
+<rect x="167.9" y="184" width="992.1" height="20" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="167.9" y="184" width="529.4" height="20" rx="4" fill="#FF8800" data-role="bar"/>
+<text x="705.3" y="198.5" font-size="13" fill="#646A73">46%</text>
+<rect x="167.9" y="208" width="992.1" height="20" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="167.9" y="208" width="920.8" height="20" rx="4" fill="#3370FF" data-role="bar"/>
+<text x="1096.7" y="222.5" font-size="13" fill="#646A73">80%</text>
+<text x="153.9" y="286.9" font-size="14" fill="#1F2329" text-anchor="end">多图锚点对比</text>
+<rect x="167.9" y="248" width="992.1" height="20" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="167.9" y="248" width="4" height="20" rx="4" fill="#BBBFC4" data-role="bar"/>
+<text x="179.9" y="262.5" font-size="13" fill="#646A73">0%</text>
+<rect x="167.9" y="272" width="992.1" height="20" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="167.9" y="272" width="286.6" height="20" rx="4" fill="#FF8800" data-role="bar"/>
+<text x="462.5" y="286.5" font-size="13" fill="#646A73">24.9%</text>
+<rect x="167.9" y="296" width="992.1" height="20" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="167.9" y="296" width="667.6" height="20" rx="4" fill="#3370FF" data-role="bar"/>
+<text x="843.4" y="310.5" font-size="13" fill="#646A73">58%</text>
+<text x="153.9" y="374.9" font-size="14" fill="#1F2329" text-anchor="end">视频关键帧滑窗</text>
+<rect x="167.9" y="336" width="992.1" height="20" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="167.9" y="336" width="4" height="20" rx="4" fill="#BBBFC4" data-role="bar"/>
+<text x="179.9" y="350.5" font-size="13" fill="#646A73">0%</text>
+<rect x="167.9" y="360" width="992.1" height="20" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="167.9" y="360" width="428.2" height="20" rx="4" fill="#FF8800" data-role="bar"/>
+<text x="604" y="374.5" font-size="13" fill="#646A73">37.2%</text>
+<rect x="167.9" y="384" width="992.1" height="20" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="167.9" y="384" width="749.3" height="20" rx="4" fill="#3370FF" data-role="bar"/>
+<text x="925.2" y="398.5" font-size="13" fill="#646A73">65.1%</text>
+<text x="40" y="444" font-size="12" fill="#646A73" data-role="source">来源：27-multimodal-vlm/sim_vlm_radix.py --scenario workload</text>
+</svg>

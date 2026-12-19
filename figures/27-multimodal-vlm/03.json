@@ -1,0 +1,39 @@
+{
+  "type": "compare",
+  "title": "SGLang 内容哈希树与 vLLM V1 满块链式哈希的分工取舍",
+  "subtitle": "两套主流引擎在多模态前缀复用、编码器缓存和驱逐策略上的实现对照",
+  "source": "来源：SGLang v1.0.0 与 vLLM V1 源码对照整理",
+  "cards": [
+    {
+      "title": "SGLang（RadixCache + pad_value）",
+      "subtitle": "统一前缀树管理文本与图像",
+      "id": "①",
+      "icon": "✓",
+      "primary": true,
+      "tone": "main",
+      "verdict": "前缀复用原生一体",
+      "rows": [
+        ["图像键", "像素内容 SHA-256 负整数占位"],
+        ["树结构", "按页索引 Radix 树，动态分裂"],
+        ["跨 URL 复用", {"v": "支持（无视签名与 base64）", "tone": "good"}],
+        ["编码器缓存", "mm_embedding_cache 辅助"],
+        ["调度联动", "LPM 排序直接聚合共享图像请求"]
+      ]
+    },
+    {
+      "title": "vLLM V1（链式块哈希 + EncoderCache）",
+      "subtitle": "KV 块哈希与视觉编码缓存解耦",
+      "id": "②",
+      "icon": "✓",
+      "tone": "contrast",
+      "verdict": "无序多图复用更稳",
+      "rows": [
+        ["图像键", "多模态哈希混入块链式哈希"],
+        ["树结构", "固定块大小哈希表（BlockPool）"],
+        ["独立编码缓存", {"v": "EncoderCacheManager 预算管理", "tone": "good"}],
+        ["跨序复用", "图像位置变动仍可命中编码缓存"],
+        ["调度联动", "编码预算与 Prefill token 预算双限"]
+      ]
+    }
+  ]
+}

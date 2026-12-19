@@ -1,0 +1,99 @@
+{
+  "type": "graph",
+  "title": "图像解码与 ViT 突发放进了 SRT 三进程的新瓶颈",
+  "subtitle": "从 HTTP 接入到首 token 输出；红色标出多模态新增的 CPU 与显存瓶颈",
+  "source": "来源：SGLang v1.0.0（13e05b5）SRT 架构整理",
+  "stages": [
+    {
+      "name": "接入与预处理",
+      "nodes": [
+        {
+          "id": "tok",
+          "title": "分词与解码进程",
+          "sub": "图像解码 · 缩放 · SHA-256",
+          "tone": "risk",
+          "emph": true
+        }
+      ]
+    },
+    {
+      "name": "调度与缓存",
+      "nodes": [
+        {
+          "id": "radix",
+          "title": "RadixCache",
+          "sub": "文本 + pad_value 前缀匹配",
+          "tone": "good"
+        },
+        {
+          "id": "adder",
+          "title": "PrefillAdder",
+          "sub": "分块与视觉图像预算",
+          "tone": "main"
+        }
+      ]
+    },
+    {
+      "name": "GPU 执行",
+      "nodes": [
+        {
+          "id": "vit",
+          "title": "ViT 视觉编码器",
+          "sub": "原子编码 · 瞬时激活峰值",
+          "tone": "risk",
+          "emph": true
+        },
+        {
+          "id": "llm",
+          "title": "LLM 混合前向",
+          "sub": "视觉嵌入注入 + KV 写入",
+          "tone": "main"
+        }
+      ]
+    },
+    {
+      "name": "流式返回",
+      "nodes": [
+        {
+          "id": "detok",
+          "title": "Detokenizer",
+          "sub": "token 转文本回传",
+          "tone": "base"
+        }
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "from": "tok",
+      "to": "radix",
+      "label": "ZMQ"
+    },
+    {
+      "from": "radix",
+      "to": "adder",
+      "label": "未命中段"
+    },
+    {
+      "from": "radix",
+      "to": "llm",
+      "label": "全命中跳过 ViT",
+      "tone": "good"
+    },
+    {
+      "from": "adder",
+      "to": "vit",
+      "label": "未命中图像"
+    },
+    {
+      "from": "vit",
+      "to": "llm",
+      "label": "视觉嵌入"
+    },
+    {
+      "from": "llm",
+      "to": "detok",
+      "label": "输出 token"
+    }
+  ]
+}

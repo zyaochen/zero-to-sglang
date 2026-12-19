@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 420" width="1200" height="420">
+<rect x="0" y="0" width="1200" height="420" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">图像解码与 ViT 突发放进了 SRT 三进程的新瓶颈</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">从 HTTP 接入到首 token 输出；红色标出多模态新增的 CPU 与显存瓶颈</text>
+<text x="144" y="147.8" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">接入与预处理</text>
+<text x="448" y="147.8" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">调度与缓存</text>
+<text x="752" y="147.8" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">GPU 执行</text>
+<text x="1056" y="147.8" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">流式返回</text>
+<polyline points="252,195.3 330,195.3" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="330,189.3 340,195.3 330,201.3" fill="#8F959E"/>
+<polyline points="556,195.3 601.5,195.3 601.5,316.3 634,316.3" fill="none" stroke="#34C724" stroke-width="2"/>
+<polygon points="634,310.3 644,316.3 634,322.3" fill="#34C724"/>
+<polyline points="556,316.3 592.5,316.3 592.5,195.3 634,195.3" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="634,189.3 644,195.3 634,201.3" fill="#8F959E"/>
+<polyline points="860,316.3 938,316.3" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="938,310.3 948,316.3 938,322.3" fill="#8F959E"/>
+<polyline points="448,231.8 448,269.8" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="442,269.8 448,279.8 454,269.8" fill="#8F959E"/>
+<polyline points="752,231.8 752,269.8" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="746,269.8 752,279.8 758,269.8" fill="#8F959E"/>
+<rect x="40" y="162.8" width="208" height="65" rx="8" fill="#FEF1F1" stroke="#F54A45" stroke-width="2" data-role="node"/>
+<text x="144" y="190.7" font-size="14" fill="#D83931" font-weight="bold" text-anchor="middle">分词与解码进程</text>
+<text x="144" y="210.5" font-size="12" fill="#646A73" text-anchor="middle">图像解码 · 缩放 · SHA-256</text>
+<rect x="344" y="162.8" width="208" height="65" rx="8" fill="#F0FBEF" stroke="#8EE085" stroke-width="1.5" data-role="node"/>
+<text x="448" y="190.7" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">RadixCache</text>
+<text x="448" y="210.5" font-size="12" fill="#646A73" text-anchor="middle">文本 + pad_value 前缀匹配</text>
+<rect x="344" y="283.8" width="208" height="65" rx="8" fill="#F0F4FF" stroke="#82A7FC" stroke-width="1.5" data-role="node"/>
+<text x="448" y="311.7" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">PrefillAdder</text>
+<text x="448" y="331.5" font-size="12" fill="#646A73" text-anchor="middle">分块与视觉图像预算</text>
+<rect x="648" y="162.8" width="208" height="65" rx="8" fill="#FEF1F1" stroke="#F54A45" stroke-width="2" data-role="node"/>
+<text x="752" y="190.7" font-size="14" fill="#D83931" font-weight="bold" text-anchor="middle">ViT 视觉编码器</text>
+<text x="752" y="210.5" font-size="12" fill="#646A73" text-anchor="middle">原子编码 · 瞬时激活峰值</text>
+<rect x="648" y="283.8" width="208" height="65" rx="8" fill="#F0F4FF" stroke="#82A7FC" stroke-width="1.5" data-role="node"/>
+<text x="752" y="311.7" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">LLM 混合前向</text>
+<text x="752" y="331.5" font-size="12" fill="#646A73" text-anchor="middle">视觉嵌入注入 + KV 写入</text>
+<rect x="952" y="283.8" width="208" height="65" rx="8" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" data-role="node"/>
+<text x="1056" y="311.7" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">Detokenizer</text>
+<text x="1056" y="331.5" font-size="12" fill="#646A73" text-anchor="middle">token 转文本回传</text>
+<text x="291" y="186.3" font-size="12" fill="#646A73" text-anchor="middle">ZMQ</text>
+<text x="456" y="254.8" font-size="12" fill="#646A73">未命中段</text>
+<text x="609.5" y="259.8" font-size="12" fill="#2EA121" font-weight="bold">全命中跳过 ViT</text>
+<text x="584.5" y="259.8" font-size="12" fill="#646A73" text-anchor="end">未命中图像</text>
+<text x="760" y="254.8" font-size="12" fill="#646A73">视觉嵌入</text>
+<text x="899" y="307.3" font-size="12" fill="#646A73" text-anchor="middle">输出 token</text>
+<text x="40" y="396" font-size="12" fill="#646A73" data-role="source">来源：SGLang v1.0.0（13e05b5）SRT 架构整理</text>
+</svg>

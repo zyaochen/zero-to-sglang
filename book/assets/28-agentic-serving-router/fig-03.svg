@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 420" width="1200" height="420">
+<rect x="0" y="0" width="1200" height="420" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">工具停顿期 KV 先下沉到主机 HiCache 再按需热回拉</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">外部工具调用暂停 2 到 5 秒时，不锁死 GPU 显存，由路由器亲和与主机内存共同保住前缀</text>
+<rect x="40" y="144.8" width="204.9" height="186" rx="12" fill="#F0F4FF" stroke="#82A7FC" stroke-width="1.5" data-role="step"/>
+<circle cx="220.9" cy="170.8" r="13" fill="#E1EAFF" stroke="#3370FF" stroke-width="2"/>
+<text x="220.9" y="175.3" font-size="13" fill="#245BDB" font-weight="bold" text-anchor="middle">1</text>
+<text x="60" y="185.1" font-size="18" fill="#1F2329" font-weight="bold">第 1 轮推理</text>
+<text x="60" y="213.1" font-size="18" fill="#1F2329" font-weight="bold">完成</text>
+<text x="60" y="249.9" font-size="26" fill="#245BDB" font-weight="bold">0 ms 停顿</text>
+<text x="60" y="282.7" font-size="14" fill="#646A73">KV 驻留 Worker GPU</text>
+<text x="60" y="304.7" font-size="14" fill="#646A73">Router 记录影子前缀</text>
+<rect x="345" y="144.8" width="204.9" height="186" rx="12" fill="#FFF5EB" stroke="#FFBA6B" stroke-width="1.5" data-role="step"/>
+<circle cx="526" cy="170.8" r="13" fill="#FFF1E0" stroke="#FF8800" stroke-width="2"/>
+<text x="526" y="175.3" font-size="13" fill="#D46B08" font-weight="bold" text-anchor="middle">2</text>
+<text x="365" y="185.1" font-size="18" fill="#1F2329" font-weight="bold">工具停顿下沉</text>
+<text x="365" y="221.9" font-size="26" fill="#D46B08" font-weight="bold">2–5 s</text>
+<text x="365" y="254.7" font-size="14" fill="#646A73">GPU 按 LRU 逐出叶子</text>
+<text x="365" y="276.7" font-size="14" fill="#646A73">异步 DMA 写入 Host</text>
+<text x="365" y="298.7" font-size="14" fill="#646A73">RAM</text>
+<rect x="650" y="144.8" width="204.9" height="186" rx="12" fill="#F0FBEF" stroke="#8EE085" stroke-width="1.5" data-role="step"/>
+<circle cx="831" cy="170.8" r="13" fill="#E4FAE1" stroke="#34C724" stroke-width="2"/>
+<text x="831" y="175.3" font-size="13" fill="#2EA121" font-weight="bold" text-anchor="middle">3</text>
+<text x="670" y="185.1" font-size="18" fill="#1F2329" font-weight="bold">携带观察回流</text>
+<text x="670" y="221.9" font-size="26" fill="#2EA121" font-weight="bold">＜ 1 ms</text>
+<text x="670" y="254.7" font-size="14" fill="#646A73">Router 近似树命中原</text>
+<text x="670" y="276.7" font-size="14" fill="#646A73">节点</text>
+<text x="670" y="298.7" font-size="14" fill="#646A73">绕开无状态随机打散</text>
+<rect x="955.1" y="144.8" width="204.9" height="186" rx="12" fill="#E4FAE1" stroke="#34C724" stroke-width="2" data-role="step"/>
+<circle cx="1136" cy="170.8" r="13" fill="#E4FAE1" stroke="#34C724" stroke-width="2"/>
+<text x="1136" y="175.3" font-size="13" fill="#2EA121" font-weight="bold" text-anchor="middle">4</text>
+<text x="975.1" y="185.1" font-size="18" fill="#1F2329" font-weight="bold">PCIe 热回拉</text>
+<text x="975.1" y="221.9" font-size="26" fill="#2EA121" font-weight="bold">1.1 ms/1K</text>
+<text x="975.1" y="254.7" font-size="14" fill="#646A73">仅重算新增观察 token</text>
+<text x="975.1" y="276.7" font-size="14" fill="#646A73">64K 上下文快 12.2 倍</text>
+<polyline points="250.9,237.8 329,237.8" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="329,231.8 339,237.8 329,243.8" fill="#8F959E"/>
+<text x="295" y="228.8" font-size="12" fill="#646A73" text-anchor="middle">释放显存锁</text>
+<polyline points="556,237.8 634,237.8" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="634,231.8 644,237.8 634,243.8" fill="#8F959E"/>
+<text x="600" y="228.8" font-size="12" fill="#646A73" text-anchor="middle">原会话返回</text>
+<polyline points="861,237.8 939.1,237.8" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="939.1,231.8 949.1,237.8 939.1,243.8" fill="#8F959E"/>
+<text x="905" y="228.8" font-size="12" fill="#646A73" text-anchor="middle">命中 HiCache</text>
+<text x="40" y="396" font-size="12" fill="#646A73" data-role="source">来源：SGLang HiCache 与 sgl-router 协同路径整理</text>
+</svg>

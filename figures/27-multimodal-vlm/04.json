@@ -1,0 +1,48 @@
+{
+  "type": "timeline",
+  "title": "单步限 2 张图把混合分块下的解码 ITL P99 压低 65%",
+  "subtitle": "6 张 1280×720 图进队列时，不分块会堵死并发解码 242 ms；拆成 3 步每步 2 图后 P99 降至 84.3 ms",
+  "source": "来源：27-multimodal-vlm/sim_vlm_radix.py --scenario chunk",
+  "axis": {
+    "min": 0,
+    "max": 260,
+    "ticks": [0, 50, 100, 150, 200, 250],
+    "unit": "ms"
+  },
+  "lanes": [
+    {
+      "label": "不分块（-1）",
+      "spans": [
+        {"start": 0, "end": 18, "text": "Decode", "tone": "base"},
+        {"start": 18, "end": 134, "text": "8 图 ViT 原子突发", "tone": "risk", "emph": true},
+        {"start": 134, "end": 242, "text": "整批 Prefill（堵死解码）", "tone": "risk"}
+      ]
+    },
+    {
+      "label": "Chunk 8192 / 4图",
+      "spans": [
+        {"start": 0, "end": 18, "text": "D", "tone": "base"},
+        {"start": 18, "end": 76, "text": "ViT 4图", "tone": "contrast"},
+        {"start": 76, "end": 150, "text": "Chunk 1 + D", "tone": "main"},
+        {"start": 150, "end": 225, "text": "ViT 4图 + Chunk 2", "tone": "contrast"}
+      ]
+    },
+    {
+      "label": "Chunk 4096 / 2图",
+      "spans": [
+        {"start": 0, "end": 68, "text": "2图 + C1 + D", "tone": "good"},
+        {"start": 68, "end": 148, "text": "2图 + C2 + D", "tone": "good"},
+        {"start": 148, "end": 228, "text": "2图 + C3 + D", "tone": "good"}
+      ]
+    }
+  ],
+  "markers": [
+    {"at": 84, "label": "4096/2图 ITL P99 84.3ms", "tone": "good"},
+    {"at": 242, "label": "不分块 ITL P99 242.2ms", "tone": "risk"}
+  ],
+  "legend": [
+    {"label": "并发平滑分块（推荐）", "tone": "good"},
+    {"label": "大块 ViT 突发", "tone": "contrast"},
+    {"label": "严重卡顿解码的突发步", "tone": "risk"}
+  ]
+}

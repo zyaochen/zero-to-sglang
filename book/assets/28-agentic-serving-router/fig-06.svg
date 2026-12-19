@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 568" width="1200" height="568">
+<rect x="0" y="0" width="1200" height="568" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">4 路到 16 路并行分支共享前缀可省 71% 到 88% 的 KV 显存</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">共享前缀 6,144 token、每分支独有后缀 384 token（64 KiB/tok）；Radix 页表引用零拷贝复用前缀</text>
+<text x="40" y="140" font-size="12" fill="#646A73">KV 显存占用（GiB）</text>
+<line x1="65.2" y1="452" x2="979.4" y2="452" stroke="#C9CDD4" stroke-width="1"/>
+<text x="55.2" y="456" font-size="12" fill="#646A73" text-anchor="end">0</text>
+<line x1="65.2" y1="377" x2="979.4" y2="377" stroke="#EFF0F1" stroke-width="1"/>
+<text x="55.2" y="381" font-size="12" fill="#646A73" text-anchor="end">2</text>
+<line x1="65.2" y1="302" x2="979.4" y2="302" stroke="#EFF0F1" stroke-width="1"/>
+<text x="55.2" y="306" font-size="12" fill="#646A73" text-anchor="end">4</text>
+<line x1="65.2" y1="227" x2="979.4" y2="227" stroke="#EFF0F1" stroke-width="1"/>
+<text x="55.2" y="231" font-size="12" fill="#646A73" text-anchor="end">6</text>
+<line x1="65.2" y1="152" x2="979.4" y2="152" stroke="#EFF0F1" stroke-width="1"/>
+<text x="55.2" y="156" font-size="12" fill="#646A73" text-anchor="end">8</text>
+<text x="65.2" y="474" font-size="12" fill="#646A73" text-anchor="middle">1 路</text>
+<text x="293.7" y="474" font-size="12" fill="#646A73" text-anchor="middle">2 路</text>
+<text x="522.3" y="474" font-size="12" fill="#646A73" text-anchor="middle">4 路</text>
+<text x="750.8" y="474" font-size="12" fill="#646A73" text-anchor="middle">8 路</text>
+<text x="979.4" y="474" font-size="12" fill="#646A73" text-anchor="middle">16 路</text>
+<text x="522.3" y="498" font-size="12" fill="#646A73" text-anchor="middle">并行分支扇出路数</text>
+<polygon points="65.2,437 293.7,422 522.3,392.4 750.8,332.4 979.4,212.8 979.4,452 65.2,452" fill="#FEF1F1" fill-opacity="0.6"/>
+<polyline points="65.2,437 293.7,422 522.3,392.4 750.8,332.4 979.4,212.8" fill="none" stroke="#F54A45" stroke-width="2.5"/>
+<circle cx="65.2" cy="437" r="4" fill="#FFFFFF" stroke="#F54A45" stroke-width="2" data-role="series-point"/>
+<text x="73.2" y="427" font-size="12" fill="#D83931" font-weight="bold">0.4GiB</text>
+<circle cx="293.7" cy="422" r="4" fill="#FFFFFF" stroke="#F54A45" stroke-width="2" data-role="series-point"/>
+<text x="293.7" y="410" font-size="12" fill="#D83931" font-weight="bold" text-anchor="middle">0.8GiB</text>
+<circle cx="522.3" cy="392.4" r="4" fill="#FFFFFF" stroke="#F54A45" stroke-width="2" data-role="series-point"/>
+<text x="522.3" y="414.4" font-size="12" fill="#D83931" font-weight="bold" text-anchor="middle">1.59GiB</text>
+<circle cx="750.8" cy="332.4" r="4" fill="#FFFFFF" stroke="#F54A45" stroke-width="2" data-role="series-point"/>
+<text x="750.8" y="354.4" font-size="12" fill="#D83931" font-weight="bold" text-anchor="middle">3.19GiB</text>
+<circle cx="979.4" cy="212.8" r="4" fill="#FFFFFF" stroke="#F54A45" stroke-width="2" data-role="series-point"/>
+<polyline points="65.2,437 293.7,436.2 522.3,434.4 750.8,431 979.4,423.9" fill="none" stroke="#3370FF" stroke-width="2.5"/>
+<circle cx="65.2" cy="437" r="4" fill="#FFFFFF" stroke="#3370FF" stroke-width="2" data-role="series-point"/>
+<circle cx="293.7" cy="436.2" r="4" fill="#FFFFFF" stroke="#3370FF" stroke-width="2" data-role="series-point"/>
+<circle cx="522.3" cy="434.4" r="4" fill="#FFFFFF" stroke="#3370FF" stroke-width="2" data-role="series-point"/>
+<circle cx="750.8" cy="431" r="4" fill="#FFFFFF" stroke="#3370FF" stroke-width="2" data-role="series-point"/>
+<text x="750.8" y="419" font-size="12" fill="#245BDB" font-weight="bold" text-anchor="middle">0.56GiB</text>
+<circle cx="979.4" cy="423.9" r="4" fill="#FFFFFF" stroke="#3370FF" stroke-width="2" data-role="series-point"/>
+<text x="991.4" y="213.8" font-size="13" fill="#D83931" font-weight="bold">无共享独立 KV</text>
+<text x="991.4" y="229.8" font-size="12" fill="#D83931">6.38GiB</text>
+<text x="991.4" y="424.9" font-size="13" fill="#245BDB" font-weight="bold">Radix 零拷贝共享 KV</text>
+<text x="991.4" y="440.9" font-size="12" fill="#245BDB">0.75GiB</text>
+<text x="971.4" y="413.9" font-size="13" fill="#245BDB" font-weight="bold" text-anchor="end">省 88.2%</text>
+<text x="40" y="544" font-size="12" fill="#646A73" data-role="source">来源：28-agentic-serving-router/sim_sgl_router.py --scenario branch</text>
+</svg>

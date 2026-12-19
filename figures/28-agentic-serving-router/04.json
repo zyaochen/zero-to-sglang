@@ -1,0 +1,33 @@
+{
+  "type": "line",
+  "title": "上下文拉长到 64K 时 HiCache 热回拉比重算快 12.2 倍",
+  "subtitle": "GPU KV 池 40 GiB、PCIe Gen5 有效带宽 42 GiB/s；二次注意力让重算耗时超线性上升",
+  "source": "来源：28-agentic-serving-router/sim_sgl_router.py --scenario hicache",
+  "x": {
+    "labels": ["4K", "8K", "16K", "32K", "64K"],
+    "title": "会话上下文长度 (tokens)"
+  },
+  "y": {
+    "title": "恢复前缀耗时",
+    "unit": " ms",
+    "min": 0
+  },
+  "series": [
+    {
+      "name": "驱逐后全量重算",
+      "values": [37.2, 79.0, 176.8, 428.9, 1158.4],
+      "tone": "risk",
+      "area": true,
+      "labels": true
+    },
+    {
+      "name": "Host HiCache 热回拉",
+      "values": [6.0, 11.9, 23.8, 47.6, 95.2],
+      "tone": "good",
+      "labels": true
+    }
+  ],
+  "notes": [
+    {"series": 0, "index": 4, "text": "12.2× 差距"}
+  ]
+}

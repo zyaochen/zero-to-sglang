@@ -58,6 +58,8 @@
 | `24-qwen-hybrid-deploy/` | SGL-24 Qwen3.8-27B 混合 GDN 部署 | plan.py 算 Qwen3.8-27B / Qwen3.5-35B-A3B 的 TP 头整除、GDN 状态槽 + 全注意力 KV 双账容量和 MoE EP 专家分配；17 个单测 |
 | `25-embedding-rerank/` | SGL-25 Embedding 与 Rerank 服务 | `--is-embedding` 什么时候必须加、Qwen3-Reranker 为什么不能加、`--prefill-only-disable-kv-cache`、rerank 算力账、截维；起服、压测和客户端 |
 | `26-qwen4-35b-a3b-deploy/` | SGL-26 Qwen4-35B-A3B 部署 | plan.py 拆 GPU 主干与 PLE n-gram 表、按 BF16 主 KV + FP8 Indexer（page_size=64）+ BF16 GDN 状态算双池配比，生成 H200 / PRO 6000 / DGX Spark / RTX 5090 启动命令（含 NEXTN 与 DFlash2）；smoke.py、bench.sh |
+| `27-multimodal-vlm/` | SGL-27 多模态 VLM 推理 | sim_vlm_radix.py 复现内容哈希 `pad_value` 与按页索引 Radix 树、ViT 瞬时激活与混合 GDN 双账本、混合分块 `PrefillAdder` 视觉预算仿真及三类视觉业务对比；17 个单测 |
+| `28-agentic-serving-router/` | SGL-28 Agentic Serving 与前缀感知路由 | sim_sgl_router.py 复现 `sgl-router` 近似 Radix 树与双阈值动态切道、8 节点（GPU + HiCache）Agent 集群策略对比、分支零拷贝共享与工具停顿盈亏平衡；16 个单测 |
 
 目录会随章节发布逐个填满，还没发布的章节目录里只有一份 README 写明计划。
 

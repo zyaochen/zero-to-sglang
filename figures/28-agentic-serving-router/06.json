@@ -1,0 +1,33 @@
+{
+  "type": "line",
+  "title": "4 路到 16 路并行分支共享前缀可省 71% 到 88% 的 KV 显存",
+  "subtitle": "共享前缀 6,144 token、每分支独有后缀 384 token（64 KiB/tok）；Radix 页表引用零拷贝复用前缀",
+  "source": "来源：28-agentic-serving-router/sim_sgl_router.py --scenario branch",
+  "x": {
+    "labels": ["1 路", "2 路", "4 路", "8 路", "16 路"],
+    "title": "并行分支扇出路数"
+  },
+  "y": {
+    "title": "KV 显存占用",
+    "unit": " GiB",
+    "min": 0
+  },
+  "series": [
+    {
+      "name": "无共享独立 KV",
+      "values": [0.40, 0.80, 1.59, 3.19, 6.38],
+      "tone": "risk",
+      "area": true,
+      "labels": true
+    },
+    {
+      "name": "Radix 零拷贝共享 KV",
+      "values": [0.40, 0.42, 0.47, 0.56, 0.75],
+      "tone": "main",
+      "labels": true
+    }
+  ],
+  "notes": [
+    {"series": 1, "index": 4, "text": "省 88.2%"}
+  ]
+}
