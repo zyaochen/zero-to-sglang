@@ -2,7 +2,7 @@
 
 > 🎯 <p>**遇到的问题**：2026 年 9 月 15 日到 10 月 26 日这 42 天，SGLang 主干合进了 2,693 个提交，平均每天约 64 个。三份发行说明列出的是结果：新模型、NVFP4、AMD 适配、更高的 decode 吞吐<a href="https://github.com/sgl-project/sglang/releases/tag/v0.5.20">[1]</a><a href="https://github.com/sgl-project/sglang/releases/tag/v0.5.21">[2]</a><a href="https://github.com/sgl-project/sglang/releases/tag/v0.5.22">[3]</a>。上线前真正要问的是另外几件事：这个数在自己的负载上能不能复现，几个新特性能不能一起开，哪一项快了以后别处是不是变慢。</p><p>答案藏在 PR 的机制里：缓存地址怎样翻译，PD 换角色时哪些状态要重建，投机 token 被拒后状态怎样回滚，权重加载怎样绕开串行 I/O。这一篇按 42 天的代码变更做一次复盘，每个主题只问三件事：原来卡在哪，PR 加了什么机制，代价落在哪。</p><p>**主线**：42 天的改动收敛到三件事：同一块状态只有一个地址，状态在实例之间搬运要有协议，开关的收益由负载决定；读 PR 时只信端到端数和组合条件。</p><p>**读完这一篇**：拿到发行说明，能分清哪些改动影响自己的用法。能说清融合草稿 KV、Rust TreeCore、SeaweedFS L3、PD 角色切换和 prefill_complete 怎么开、何时被拒或回退、从哪行日志确认生效。能把 kernel 加速换算成端到端预期，升级到 v0.5.22 前查清哪些项会起不来、哪些会悄悄改行为。</p><p>**代码**：这一篇不另写模拟器，实验用 sglang.benchmark.serving 和启动日志完成，压测方法沿用 [SGL-03｜上手｜指标与压测：TTFT、TPOT、ITL 与 goodput](./03-bench.md)。源码链接都指向主干 8fabf5e，例如分配策略在 <a href="https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/disagg.py#L59">disagg.py:59</a>，角色切换的拒绝清单在 <a href="https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/pd_disaggregation_hook.py#L164">pd_disaggregation_hook.py:164</a>，融合草稿 KV 的判定在 <a href="https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/kv_cache_configurator.py#L1079">kv_cache_configurator.py:1079</a>，TreeCore 后端的选择在 <a href="https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/unified_cache/tree_core_registry.py#L109">tree_core_registry.py:109</a>。提交统计取自同一窗口的 git log，主干快照 bc809a3622。性能数字来自各 PR 描述和 LMSYS 博客，除特别说明外由项目方或合作方发布。</p>
 
-# 导读：结论先行
+## 导读：结论先行
 
 1. **缓存开始统一寻址**。普通 KV、滑窗状态、Mamba 状态和草稿 KV 原先各有各的池和编号，现在收进同一套槽位，读写时由翻译器把虚拟号换成物理号。融合草稿 KV 让 Kimi-Linear 每 rank 从 127.8 GiB 降到 90.8 GiB，前提是草稿层是稠密全注意力。
 2. **L3 读回不总比重算快**。SeaweedFS 作 L3 时，13.2K token 前缀的 TTFT 从 31.9 秒降到 6.83 秒；同一张 A10 上，约 25K token 以下的前缀直接重算仍可能更快。开不开 L3，看前缀长度分布和存储链路。
@@ -16,7 +16,7 @@
 
 **📎 与系列其他文档的分工**：这一篇只讲新东西，旧机制默认已经熟悉。HiCache 三层缓存的基本结构见 [SGL-14｜原理｜HiCache：显存、主机内存、远端存储三层 KV 缓存](./14-hicache.md)，PD 分离的传输和 bootstrap 见 [SGL-15｜原理｜PD 分离：prefill 和 decode 拆到两组卡上](./15-pd-disagg.md)，投机解码的接受率和验证成本见 [SGL-13｜原理｜投机解码：EAGLE、MTP、NGRAM 怎么选、怎么调](./13-speculative.md)，NVFP4 与 FP8 KV 的容量账见 [SGL-12｜原理｜量化：FP8、INT4 与 KV 量化怎么选](./12-quantization.md)，CUDA Graph 和 overlap 见 [SGL-09｜原理｜Overlap 调度与 CUDA Graph：把 CPU 开销藏到 GPU 后面](./09-overlap-cudagraph.md)，调度器的准入与抢占见 [SGL-05｜原理｜调度器：waiting、running 与 KV 预算](./05-scheduler.md)，前缀树的分裂和驱逐见 [SGL-08｜原理｜RadixAttention：基数树的匹配、插入、加锁与驱逐](./08-radix-attention.md)，指标与 profiling 见 [SGL-18｜实战｜可观测与 profiling：从指标到 kernel](./18-observability.md)，网关路由与 RL 权重更新见 [SGL-19｜实战｜集群与 RL rollout：路由、权重同步与长尾](./19-cluster-rl.md)，压测方法见 [SGL-03｜上手｜指标与压测：TTFT、TPOT、ITL 与 goodput](./03-bench.md)。这里只讲 42 天里这些机制变了什么，以及变化带来的新约束。
 
-# 第 1 章 问题：清单越长，越难判断哪一条对自己有用
+## 第 1 章 问题：清单越长，越难判断哪一条对自己有用
 
 先看规模。窗口内主干新增 2,693 个提交，标题里能识别出 2,685 个不同的 PR 编号，说明绝大多数提交是 squash 合并的单个 PR。工作日 2,006 个，周末 687 个，周末约占四分之一。按邮箱能区分出 496 个作者身份，其中两个是合并和发版的自动化账号，仍能看出这个项目不靠少数维护者撑着。同时维护几十种模型结构、NVIDIA/AMD/Intel/Apple 多个硬件后端、LLM 和 Diffusion 两类负载，评审和 CI 的压力已经和写功能一样大。
 
@@ -53,9 +53,9 @@
 | 同期 vLLM 的提交分布、同类问题的不同解法 | 2.8 同一个 42 天里的 vLLM |
 | 新开关怎么验证、升级要查什么 | 第 4 章、第 6 章 |
 
-# 第 2 章 原理：三条主线上的关键合并
+## 第 2 章 原理：三条主线上的关键合并
 
-## 2.1 统一寻址：一块状态只有一个地址
+### 2.1 统一寻址：一块状态只有一个地址
 
 现代模型的缓存早就不只是普通的 K 和 V。MLA 存压缩后的 latent，滑窗注意力有窗口边界，Mamba、GDN、KDA 这类线性注意力层存的是循环状态，EAGLE 和 MTP 还有草稿模型自己的 KV。这些状态可能分别放在 GPU、主机内存和远端存储里。过去每类状态各有各的池、各有各的编号，前缀命中以后要分别去几个池里找；只恢复了 KV 而漏了循环状态，结果不会报错，只会悄悄算错。这个月缓存方向的主要工作，是把这些状态收进一套寻址和回收机制。
 
@@ -67,13 +67,13 @@
 | #41769 跳过空的 index-K[[10]](https://github.com/sgl-project/sglang/pull/41769) | DSA 传输先按 PP 层对齐，再跳过不读取自己 index-K 的层 | GLM-5.2 Prefill KV 容量 +11.6%，Decode +13.7%，该测试吞吐基本不变 |
 | #39108 网关分层位图[[11]](https://github.com/sgl-project/sglang/pull/39108) | 网关的缓存感知树为每个 worker 记 GPU、主机、磁盘、外部四层归属 | device 层驱逐不再抹掉主机层归属 |
 
-### Rust TreeCore：先解决 CPU 侧的锁竞争
+#### Rust TreeCore：先解决 CPU 侧的锁竞争
 
 Rust TreeCore 不是一次单纯的语言替换。模型并行度上去以后，调度进程里前缀树的插入、分裂、加锁和驱逐会先于 GPU 成为瓶颈，所以这次把这些操作和 HiCache 回写、锁凭据一起收到统一接口里，连 T-LRU 驱逐时整数和浮点的比较顺序都要和 Python 版对齐，否则两边的驱逐结果会不同。默认后端由环境变量 SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND 决定，默认值是 rust（[environ.py:745](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/environ.py#L745)）。
 
 回退条件写在 [tree_core_registry.py:44](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/unified_cache/tree_core_registry.py#L44)：开了会话感知缓存、用了 Full/SWA/Mamba 以外的组件、注册了自定义组件、非 Linux 平台、或者 torch 版本不在扩展支持的范围内，都会退回 Python 实现，并在启动日志打一行 Using the Python TreeCore 加原因（[tree_core_registry.py:119](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/unified_cache/tree_core_registry.py#L119)）。KV 分片相关的启动检查也会读同一个变量（[kv_shard_hook.py:136](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/kv_shard_hook.py#L136)）。升级后遇到驱逐行为可疑，第一步是把这个变量设成 python 对比一次。
 
-### 融合草稿 KV：草稿层借目标模型的槽位
+#### 融合草稿 KV：草稿层借目标模型的槽位
 
 ![草稿层不再自带 KV 池，借用目标模型的槽位](assets/20-contrib/fig-02.svg)
 
@@ -85,17 +85,17 @@ Rust TreeCore 不是一次单纯的语言替换。模型并行度上去以后，
 
 然后逐项排除：草稿不是 MHA 结构、草稿跑的注意力后端不在支持翻译的列表里、K/V 不等宽而后端不支持、草稿自己有滑窗或循环层、KV dtype 不同、开了 DCP 或部分主机池模式。被排除时启动日志会打 fused draft KV disabled 加原因（[kv_cache_configurator.py:1436](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/kv_cache_configurator.py#L1436)），有些组合则直接拒绝启动。上线前一定看这一行，不默认以为显存省到了。
 
-### 跳过空的 index-K：容量收益只在有缓存压力时变成吞吐
+#### 跳过空的 index-K：容量收益只在有缓存压力时变成吞吐
 
 GLM-5.2 有 78 个 DSA 层，其中 21 层负责产出 top-k 索引，其余 57 层只复用别人的索引，从来不读自己的 index-K。原来 HiCache 和 PD 传输仍然为这 57 层保留并搬运空条目。允许跳过后，Prefill 侧 KV 容量提高 11.6%，Decode 侧提高 13.7%。这组实验里吞吐没有明显变化，原因很简单：测试负载下 KV 容量本来就不是瓶颈。容量优化只有在缓存真的吃紧时才会转成吞吐，评估这类 PR 要先确认自己的服务是否受 KV 容量约束。
 
-### 网关分层位图：别让 device 驱逐抹掉主机上的缓存
+#### 网关分层位图：别让 device 驱逐抹掉主机上的缓存
 
 这是层次化缓存下一个隐蔽的错误。引擎在 device 副本被驱逐时会发出带层级标签的 KV 事件，可网关进程内的前缀树把任何 BlockRemoved 都理解为整段前缀消失。结果设备缓存周转一次，主机内存里还能快速读回的前缀就全部变成不可路由，实测主机命中只剩约 2.4%。
 
 新树为每个 worker 维护四层位图，device 驱逐只清 GPU 那一位。#41974 又把亲和下沉到 worker 内部[[12]](https://github.com/sgl-project/sglang/pull/41974)：DP 各 rank 各自持有 KV 时，网关只在 worker 级选路，同一会话的下一轮可能落到没有缓存的 rank；新路径按会话键、最长前缀、最少在途依次选 rank，并剥掉客户端伪造的 rank 头。
 
-## 2.2 L3 的价值取决于前缀长度
+### 2.2 L3 的价值取决于前缀长度
 
 #42399 新增 SeaweedFS 作为 HiCache 的 L3 后端[[13]](https://github.com/sgl-project/sglang/pull/42399)。它的难点在对象语义，传文件本身不难：每个 KV page 是一个对象，page-first 布局下几个主机缓冲区连续写进同一个对象。读回时对象大小对不上就直接当作未命中，避免把错位的数据写进 KV。
 
@@ -107,13 +107,13 @@ MLA 各 rank 持有相同的 KV，可以共用一个 key，MHA 各 rank 的 KV �
 
 这组数给出的结论很朴素：缓存值不值得读，取决于前缀长度、存储带宽和 Prefill 成本三者的比较。命中率高但前缀短的业务，开 L3 可能只是多了一条链路和一个故障点。小模型 Prefill 便宜，拐点更靠后；大模型 Prefill 贵，拐点会前移。上线前用自己的前缀长度分布压了一组。
 
-## 2.3 PD 变成控制面
+### 2.3 PD 变成控制面
 
 PD 分离把 Prefill 和 Decode 放到两组卡上，第一代的问题是怎么把 KV 从 P 搬到 D。可固定的角色很难跟上输入输出比例的波动：白天长文档多，P 不够；晚上聊天多，D 不够。这个月三个 PR 分别解决资源弹性、准入时机和异构并行[[14]](https://github.com/sgl-project/sglang/pull/28403)[[15]](https://github.com/sgl-project/sglang/pull/40703)[[16]](https://github.com/sgl-project/sglang/pull/40909)。
 
 ![PD 分离从一次性部署，变成可以在线调的控制面](assets/20-contrib/fig-04.svg)
 
-### 角色切换：只重建与角色有关的那部分
+#### 角色切换：只重建与角色有关的那部分
 
 #28403 的前提是 Prefill 和 Decode 用的是同一种 KV 池，所以换角色时不需要重新分配 KV，也不碰模型权重。真正要换的只是与角色有关的数据面：bootstrap、sender/receiver、socket、RDMA 注册，最后重新派发事件循环。
 
@@ -121,7 +121,7 @@ PD 分离把 Prefill 和 Decode 放到两组卡上，第一代的问题是怎么
 
 几个约束都写在代码里。实例必须完全空闲，因为正在跑的 Decode 请求可能还持有上游 Prefill 写来的 KV。重建失败时实例直接标成不健康，不假装回滚到原状态，由上层摘掉。启动时用 --enable-pd-role-switch 打开（[disagg.py:121](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/disagg.py#L121)），而且和下面这些特性互斥：EP 大于 1、MoE all-to-all、PP 大于 1、DP 注意力的本地控制广播、DCP 大于 1、投机解码（[pd_disaggregation_hook.py:164](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/pd_disaggregation_hook.py#L164)）。按负载自动触发切换的策略不在这个 PR 里，目前仍由运维或网关调用。
 
-### 推迟分配：改的是时机，换来的是 p95 和 p99 的交换
+#### 推迟分配：改的是时机，换来的是 p95 和 p99 的交换
 
 #40703 把 Decode 端为请求预留 KV 的时间，从请求一到就预留推迟到最终 Prefill 结果被接受之后，对应新策略 prefill_complete；默认的 early 保持原行为。Prefill 就绪后发一个带 nonce 和归属信息的就绪信号，Decode 收到再分配。
 
@@ -131,17 +131,17 @@ PD 分离把 Prefill 和 Decode 放到两组卡上，第一代的问题是怎么
 
 它的限制比角色切换还多，校验函数 [pd_disaggregation_hook.py:199](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/pd_disaggregation_hook.py#L199) 会拒绝：非 PD 部署、Mooncake 以外的传输后端、PP/注意力 CP/DCP 不为 1、注意力 TP 大于 1、PD 复用或解耦投机、角色切换、编码器分离、HiSparse、Decode 端主机缓冲、Decode 端的前缀树或 HiCache，以及 Prefill 端带存储或非 write_back 的 HiCache。KV 池类型目前只支持全注意力和 DSA（[conn.py:424](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/disaggregation/common/conn.py#L424)）。
 
-### 非对称 TP：滑窗状态要按头重新切
+#### 非对称 TP：滑窗状态要按头重新切
 
 #40909 让 P 用 TP1、D 用 TP4 这类不对称部署成为可能。改传输接口远远不够：混合滑窗模型的窗口状态必须按 token 和 KV head 的归属重新切片，并保证目标 rank 上窗口字节和外围哨兵都正确。NIXL 和 Mooncake 各自实现了这条路径，TP1 和 TP4 双向请求都能通过；PP 大于 1 或缓冲布局不兼容时在启动时拒绝（[conn.py:1764](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/disaggregation/common/conn.py#L1764)），PR 也没有宣称跨 TP 的数值完全等价。好处是两侧可以按负载形状分开定规模：P 侧少卡多实例，D 侧大 TP 扛并发。
 
-### Prefill 不再走走停停
+#### Prefill 不再走走停停
 
 还有一个调度侧的改动直接影响 PD 的 Prefill 实例。#42035 之前[[17]](https://github.com/sgl-project/sglang/pull/42035)，Prefill 的 overlap 循环在 copy_done.synchronize() 上等结果，等的这段时间不接新请求，长 Prefill 会把接收变成一停一走。新实现把同步等待换成非阻塞查询，并在 TP 的 CPU 组上做一次 MIN 归约，让所有 rank 对最老的 batch 是否完成达成一致；结果未就绪时可以继续接收并准备下一个 batch。目前由环境变量开启，限于非投机、注意力 DP 和 CP 都为 1 的路径。
 
 三项合起来，PD 已经从启动时选 Prefill 还是 Decode，变成一个涉及准入、状态、通信和故障边界的控制面。KV 传多快仍然重要，可新的难点是何时切、何时分配、失败后谁来恢复。我们的上线顺序是先用默认 early 跑稳，再按显存和 TTFT 的瓶颈逐项打开，每项单独压测。
 
-## 2.4 投机解码：正确性成了性能的一部分
+### 2.4 投机解码：正确性成了性能的一部分
 
 投机解码的表面指标是接受长度和 tok/s，代码里的复杂度来自草稿、目标、KV 和循环状态在每一步怎样对齐。这个月三个代表性 PR 分别对应生命周期、并行和边界条件。
 
@@ -159,7 +159,7 @@ HiSparse 那项改动的分量在于生命周期。验证前的 scratch、多步
 
 这张矩阵把 42 天里补上或明确拒绝的组合放在一起。绿色已经可用，橙色有前提，红色在启动时就会被拒绝。对一个成熟的推理框架，支持哪些投机算法只是功能表，能说清状态怎样提交、怎样回滚、哪些组合为什么被拒绝，才决定它能不能进生产。拒绝比静默回退好：启动失败一眼就能看到，静默回退要等到压测数据对不上才会发现。
 
-## 2.5 专用 kernel 与端到端收益
+### 2.5 专用 kernel 与端到端收益
 
 这个月最醒目的几组提升来自四条不同的模型路径。SGLang 不再追求一套通用 kernel 打天下，而是在统一接口下给热点组合建专用快路径，再用分派条件把不支持的组合挡在外面。
 
@@ -172,11 +172,11 @@ HiSparse 那项改动的分量在于生命周期。验证前的 scratch、多步
 
 这几个 PR 的深度差别很大。#41886 只加了五行默认选择，让 MiMo 避开不合适的 Triton 回退路径；#42175 则深入到层边界，把 HC、共享 gate、MoE finalize 和 GDN tile 重新编排。提升来自不同层级，用一句 kernel 优化概括会丢掉最重要的信息。四组结果的模型、卡数和并行配置都不同，不能横向相加。
 
-### 代价写在 PR 里
+#### 代价写在 PR 里
 
 #41251 在 Hopper 上缓存了派生权重，模型加载后每卡显存从 72.71 GB 涨到 75.43 GB，max_total_num_tokens 从 16,012,800 降到 14,223,104，少了约 11.2%；在线更新权重时还要关掉这些派生缓存。#42175 的 MoE 专用路径只在 hidden 2560、512 个专家取 top-10、BF16、SM10x、TP4/EP1，并且没有 LoRA、投机解码和双 batch 重叠时才启用。快 2.3 倍的代价是 KV 容量和适用范围。
 
-### NVFP4 KV：容量收益最大，Prefill 往往略慢
+#### NVFP4 KV：容量收益最大，Prefill 往往略慢
 
 #36340 为 SM100、SM103 增加了原生 packed NVFP4 KV[[25]](https://github.com/sgl-project/sglang/pull/36340)。K/V 保持按槽位排列，注意力 kernel 通过跨步视图直接读取；K 的 scale 按 token 线性排列，V 的 scale 用四个 token 交织的布局，decode 在注意力 kernel 内部反量化，省掉一次单独的整块反量化读写。用 --kv-cache-dtype nvfp4 打开（[model.py:197](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/model.py#L197)），原生布局要求 page_size 能被 4 整除（[nvfp4_kv_cache.py:157](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/quantization/nvfp4_kv_cache.py#L157)）。
 
@@ -186,7 +186,7 @@ LMSYS 博客用 Qwen3.8-27B 和 RTX PRO 6000 测出的又是另一组数[[26]](h
 
 两组结果并不矛盾，模型、GPU 和执行路径都不同。它们共同说明，NVFP4 KV 最直接的收益是字节数和容量。Prefill 嫌慢时可以用 --prefill-kv-cache-dequant-dtype fp8_e4m3 让 Prefill 先反量化到临时的 FP8 工作区（[exec\_.py:246](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/exec_.py#L246)）。这项能力官方仍标为实验性。
 
-### Vera Rubin 的提醒：20% 的 kernel 不等于 20% 的服务
+#### Vera Rubin 的提醒：20% 的 kernel 不等于 20% 的服务
 
 ![kernel 快多少，端到端往往只剩一个零头](assets/20-contrib/fig-06.svg)
 
@@ -194,19 +194,19 @@ Vera Rubin 博客给了一组很干净的对照[[27]](https://www.lmsys.org/blog
 
 框架越成熟，越需要把 microbenchmark 和请求级收益分开。局部热点只占整条 trace 的一部分，减少固定的启动开销有时比继续优化一次 GEMM 更值钱。读 PR 时，把 kernel 数和端到端数分两栏记，只拿端到端数和自己的 SLO 比。
 
-### MoE 与 MLP：专用融合继续下沉
+#### MoE 与 MLP：专用融合继续下沉
 
 Blackwell 上的 MLP 也有了专用快路径。#41887 用 CuTe DSL 把 input 乘 gate 权重、input 乘 up 权重和 SiLU(gate) 乘 up 融进同一个 dual-GEMM kernel，B200 FP8、Qwen2-7B 上输出吞吐均值提高 8.96%[[28]](https://github.com/sgl-project/sglang/pull/41887)。
 
 MegaMoE 补上了启动期的自动调优[[29]](https://github.com/sgl-project/sglang/pull/43789)：在 CUDA Graph 捕获之前准备好 decode 和 prefill 的容量档位，用同步后的 DP token 数让各 EP rank 选同一块工作区，并缓存调好的参数，首个真实 batch 不必承担调优抖动。硬件面也在扩张，除 AMD MI350/MI355 和 Intel 镜像外，Apple Silicon 补上了标准 PyTorch 后端，与已有的 MLX 路径并存[[30]](https://github.com/sgl-project/sglang/pull/36780)。
 
-## 2.6 调度器与 CUDA Graph：别让流水线停下来
+### 2.6 调度器与 CUDA Graph：别让流水线停下来
 
 调度改动不碰模型前向，却直接决定 GPU 是不是一直有活干。#40024 新增 shortest-prefill-first[[31]](https://github.com/sgl-project/sglang/pull/40024)：按剩余未命中的 token 数挑请求，并为等着的短请求预留后续块的预算，避免一个长请求长期霸占 Prefill。它是 --schedule-policy 的一个新取值（[schedule.py:86](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/schedule.py#L86)），排序逻辑在 [schedule_policy.py:416](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/schedule_policy.py#L416)；这个策略依赖前缀缓存算剩余 token，关了前缀缓存会直接报错，其他缓存感知策略则会回退到 fcfs（[schedule_policy.py:343](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/schedule_policy.py#L343)）。
 
 同月还修了两条会丢请求或打崩服务的路径。#43290 在把正在跑的 decode 混进分块 Prefill 之前，先检查 KV 装不装得下，不够就让 decode 推迟一步[[32]](https://github.com/sgl-project/sglang/pull/43290)。#43298 处理的是准入时为高优先级请求抢占了低优先级请求、最后却一个也没接纳的情况，修复后把被抢占的请求重新入队[[33]](https://github.com/sgl-project/sglang/pull/43298)。端到端测试里，原实现每轮最多丢六分之一的请求，新实现 36 个全部返回。
 
-### CUDA Graph 从 decode 扩展到 prefill 和混合块
+#### CUDA Graph 从 decode 扩展到 prefill 和混合块
 
 CUDA Graph 一直是 decode 的常规优化，这个月开始覆盖更复杂的 Prefill 路径[[34]](https://github.com/sgl-project/sglang/pull/36534)[[35]](https://github.com/sgl-project/sglang/pull/42845)[[36]](https://github.com/sgl-project/sglang/pull/43461)。DeepSeek-V4 的 C4 indexer 原先按模型最大位置 1,048,576 填充 logits，Prefill 图捕获到 16K batch 时，这块工作区就很大。
 
@@ -214,7 +214,7 @@ CUDA Graph 一直是 decode 的常规优化，这个月开始覆盖更复杂的 
 
 这条线的关键在回退设计。形状没捕获、上下文超预算、混合并行无法捕获时，请求要能干净地回到 eager。图覆盖得越广，启动时间、捕获显存和档位管理就越重要，部署时要按真实的上下文分布设上限，而不是按模型最大值。
 
-## 2.7 服务边界：加载、接口和默认值
+### 2.7 服务边界：加载、接口和默认值
 
 还有一批改动不发生在 GPU 前向里，却直接影响冷启动、接入方式和线上稳定性。
 
@@ -230,27 +230,27 @@ InstantTensor 的收益高度依赖存储。50 GB/s 的存储上，DeepSeek-R1 �
 
 Score API 的核心是池化位置。候选集合放进同一个 prompt，每个候选后面放一个提取 token，一次前向在多个位置上池化；MIS 再把候选组成块对角注意力，共享查询前缀。调度器按池化模式拆分 Prefill batch，避免逐条打分和集合打分混批后改变结果。入口是 /v1/score（[http_server.py:2050](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/entrypoints/http_server.py#L2050)）。集合打分要求关闭前缀缓存和分块 Prefill，低负载下也未必最快，它适合候选择优和 Agent 决策，替代不了生成接口。
 
-### 权重更新：能加载不等于 layout 对了
+#### 权重更新：能加载不等于 layout 对了
 
 训练侧更新权重时，如果只调 load_weights 而漏掉 postprocess_weights，参数形状能加载进去，kernel 读到的布局却已经错了。#40777 的会话在开始时把已经被 Marlin、MXFP8、NVFP4 等后处理改写过的权重恢复成可加载布局，结束时统一重做 kernel layout。目标和草稿的 runner 统一枚举，EAGLE、MTP、DFlash、DSpark 不再各走一套更新逻辑。PR 同时写明 W4A16 Triton MoE 等格式暂时不能安全 refit。
 
-### 默认值在收紧
+#### 默认值在收紧
 
 Responses 的存储改成默认关闭，PD 部署下禁止开启（[serving.py:26](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/serving.py#L26)），previous_response_id、background 和 PD 内建工具在准入阶段就返回错误。原因是这份存储没有 TTL 也没有容量上限，而且 Prefill 和 Decode 对状态存储的假设不一致。这个改动不提升吞吐，却消掉了一个无界内存泄漏和一条 Decode 可能永远等不到 KV 的故障路径。
 
 API 还加了可选的 Aaronson-Gumbel 文本水印[[42]](https://github.com/sgl-project/sglang/pull/37577)。它不额外生成 token，检测只看 token ID 和密钥，覆盖普通 decode、EAGLE/NEXTN 和混合 batch，对 DFlash、PD、beam search 等不支持的组合直接拒绝，和自定义 logit processor 也互斥（[validation_hook.py:76](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/validation_hook.py#L76)）。代价公开写着：有限 top-k 时影响在噪声内，不限 top-k 时单流吞吐损失 2.8% 到 7.2%，MTP 的 TPOT 约增加 9.2%。
 
-### 可观测性下沉到单条请求
+#### 可观测性下沉到单条请求
 
 新增的请求级 TPOT 直方图让流式和非流式请求都能按请求统计输出间隔[[43]](https://github.com/sgl-project/sglang/pull/40275)。HiCache 的存储预取等待和 staging 等待直接写进请求的 meta info[[44]](https://github.com/sgl-project/sglang/pull/43946)。DP 注意力导出每个 rank 的 token 不均衡、空转步数和同步等待[[45]](https://github.com/sgl-project/sglang/pull/42755)。以后分析一条慢请求，可以分清它是在等存储、等最慢的 rank，还是本身生成就慢。
 
-### 把并行语义从模型代码里抽出来
+#### 把并行语义从模型代码里抽出来
 
 这组重构不出现在性能标题里，影响却更长远[[46]](https://github.com/sgl-project/sglang/pull/41547)[[47]](https://github.com/sgl-project/sglang/pull/41779)。过去每个 decoder 自己把 residual 穿过每一层，再手动把两个张量交给下一个 PP rank；注意力投影的 all-reduce 与 FFN 输入的融合、DP 注意力的 gather、辅助 hidden state 的捕获、最后一层 norm 也都散在各个模型里。
 
 #41547 到 #41557 把这些收拢到统一的阶段边界，#41779 一次迁入 7 个模型。模型越来越多，每接一个都重写一遍并行通信，迟早会出现重复归约、错误的 PP 交接或漏掉辅助状态；验证过程中就顺手修好了 EXAONE 4.0 在 PP2 下起不来的问题。
 
-### Diffusion：接入 ComfyUI 是一层翻译
+#### Diffusion：接入 ComfyUI 是一层翻译
 
 Diffusion 是发行说明里条目最多的一类。新增模型之外，更有代表性的是 ComfyUI 集成模式怎样处理 checkpoint 和执行语义。#43504 让 MiniMax-H3 系列在 ComfyUI 中运行[[48]](https://github.com/sgl-project/sglang/pull/43504)，修了音频速度被重复缩放、去噪 mask 与音频变换顺序不一致的问题；8 步蒸馏的 FastH3 必须读原生的 sigma 网格，不能当普通 H3 跑。#43581 把 Qwen-Image 2.1 中 ComfyUI 行融合的 gate_up 拆开，处理参考图编辑时 latent 网格的半 token 偏移[[49]](https://github.com/sgl-project/sglang/pull/43581)。
 
@@ -260,7 +260,7 @@ Diffusion 是发行说明里条目最多的一类。新增模型之外，更有�
 
 ![不碰模型前向的改动，省下的是显存、冷启动和丢掉的请求](assets/20-contrib/fig-07.svg)
 
-## 2.8 同一个 42 天里的 vLLM
+### 2.8 同一个 42 天里的 vLLM
 
 把 vLLM 主干放进同一个窗口对照：北京时间 2026-09-15 零点到 10-26 10:30，截止时刻对齐 SGLang 快照 bc809a3622，vLLM 取主干 a23fd99 的 git log。两边都只按提交标题归类，一个提交可以同时落进几类，关键词也会漏判和误判，下面的数只用来比量级和相对差异。
 
@@ -280,7 +280,7 @@ Diffusion 是发行说明里条目最多的一类。新增模型之外，更有�
 
 这张图把两边的提交按主题并排画成占比。虚线上面几类 SGLang 投入更多，下面几类 vLLM 更多，中间的投机解码、缓存与 KV 传输两边差不多。AMD 平台在两边都是大头，vLLM 标题带 [ROCm] 标签的提交就有 353 个，FLy 和 3-bit KV 这类新功能会先在 ROCm 上出现。
 
-### 投入差得最远的几类
+#### 投入差得最远的几类
 
 Diffusion 在 SGLang 占 14.6%，在 vLLM 主仓不到 1%，多模态生成这一块 vLLM 没有放在主仓推进。PD 的差距接近五倍：SGLang 有 153 个提交，做的是 2.3 节那些控制面能力。vLLM 只有 29 个，集中在 NIXL 和 Mooncake connector 的失败处理上，后面单独讲。
 
@@ -294,7 +294,7 @@ RL 方面 vLLM 有 44 个相关提交，SGLang 只有 12 个，两边盯的环�
 
 异步 RL 里一条长回答可能跨过两次权重更新，有了 token 级的版本区间，训练端才能判断哪一段来自旧策略。vLLM 的 sleep 模式也在扩：释放 CUDA Graph 显存池[[75]](https://github.com/vllm-project/vllm/pull/59160)，卸载 KV 初始化状态[[76]](https://github.com/vllm-project/vllm/pull/59158)，NIXL 和 Mooncake 的 connector 都支持了 sleep[[77]](https://github.com/vllm-project/vllm/pull/59635)[[78]](https://github.com/vllm-project/vllm/pull/59625)。SGLang 这个月在 Rust 服务端的 meta_info 里开始回报权重版本[[79]](https://github.com/sgl-project/sglang/pull/46205)。
 
-### 同一个问题，两种解法
+#### 同一个问题，两种解法
 
 草稿 KV 放在哪，两边分歧最大。SGLang 让草稿层借目标模型的槽位，靠翻译器把虚拟号换成物理号（2.1 节）。vLLM 这个月用显式的草稿层标签替换了 EAGLE 分组的启发式判断[[80]](https://github.com/vllm-project/vllm/pull/61455)，草稿 KV 仍是独立的 KV cache group，于是要处理跨 group 的投机块预留[[81]](https://github.com/vllm-project/vllm/pull/59880)，MLA 目标配 GQA 草稿时还要在 NIXL 里按头切分草稿 KV[[82]](https://github.com/vllm-project/vllm/pull/58471)。SGLang 省下显存，换来一长串融合前提，不满足时只打一行告警。vLLM 多花显存，每个 group 的规则简单，connector 逐个 group 处理即可。
 
@@ -334,7 +334,7 @@ Rust 前端两边都在做，取舍一致。vLLM 的 Rust 前端拒绝那些会�
 
 ![同一个问题，两种解法](assets/20-contrib/fig-09.svg)
 
-### 落到选型和迁移上
+#### 落到选型和迁移上
 
 1. **PD 配比要随流量调，或者 Diffusion 和 LLM 要同栈部署**：SGLang 这 42 天的投入更集中。
 2. **异步 RL、训推同卡、引擎重启频繁**：vLLM 的权重版本区间、sleep 释放和 Fast Start 更贴近需求。
@@ -343,7 +343,7 @@ Rust 前端两边都在做，取舍一致。vLLM 的 Rust 前端拒绝那些会�
 
 两个项目在同一组问题上收敛，分歧落在默认值和失败语义上。SGLang 把能力做进调度器，用启动检查拒绝不安全的组合。vLLM 把能力放进插件和常驻进程，用租期、心跳和失败重算处理异常，同时花了一个多月换执行器。42 天的提交只反映这段时间的投入方向，看不出能力总量，选型仍要回到自己的负载上压测。
 
-# 第 3 章 源码：从开关追到判定逻辑
+## 第 3 章 源码：从开关追到判定逻辑
 
 新特性最可靠的说明书是它的启动校验。下面这张表把本篇提到的开关和它们的判定位置对应起来。读的时候重点看两类代码：拒绝清单列出哪些组合不能开，回退分支说明哪些组合能开但没生效。
 
@@ -379,11 +379,11 @@ Rust 前端两边都在做，取舍一致。vLLM 的 Rust 前端拒绝那些会�
 
 读这类代码有一个简单的原则：拒绝是好事，静默回退要警惕。启动时报错，问题当场暴露；静默回退会让服务照常起来，只在显存账、吞吐曲线或输出质量上露出一点痕迹。所以每打开一个新开关，都要在启动日志里找到对应的确认行或告警行。
 
-# 第 4 章 实验：把新开关变成可验证的实验
+## 第 4 章 实验：把新开关变成可验证的实验
 
 这一章不追求复现 PR 里的绝对数字，那些数字依赖特定的模型、卡和负载。目标是用自己的模型和流量，验证每个新开关在自己的环境里是否生效、收益多大、代价落在哪。每组实验都只改一个变量。
 
-## 4.1 融合草稿 KV 与 TreeCore：先确认生效
+### 4.1 融合草稿 KV 与 TreeCore：先确认生效
 
 在一个滑窗或 Mamba 混合模型上打开统一内存和 EAGLE3，把启动日志存下来，搜两行关键字：
 
@@ -402,7 +402,7 @@ grep -E "fused draft KV disabled|Using the Python TreeCore" launch.log
 SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python sglang serve MODEL_PATH ...
 ```
 
-## 4.2 L3 读回还是重算：扫前缀长度
+### 4.2 L3 读回还是重算：扫前缀长度
 
 先起一个带 SeaweedFS L3 的实例，再按前缀长度分档压测。每档跑两遍：第一遍写入 L3，重启实例清掉 GPU 和主机缓存后跑第二遍，第二遍的 TTFT 就是从 L3 读回的成本。同样的请求在关掉 HiCache 的实例上再跑一遍，作为重算的基线。
 
@@ -421,7 +421,7 @@ done
 
 把两条 TTFT 曲线画在一起，交点就是自己环境里的拐点。交点以下的前缀开 L3 只增加故障面；业务的前缀长度分布大部分落在交点以上，L3 才值得上。请求率要按线上真实负载设，空载时重算本身很快，差距会被低估。
 
-## 4.3 PD 推迟分配与角色切换
+### 4.3 PD 推迟分配与角色切换
 
 推迟分配要两端设同一个值，传输后端必须是 Mooncake：
 
@@ -449,7 +449,7 @@ curl -X POST http://P_HOST:30000/pd_role_switch \
 
 返回 400 时看 message，最常见的原因是还有在途请求。切换成功后，网关要同步更新这台实例的角色，否则请求还会按旧角色发过来。
 
-## 4.4 调度策略与 NVFP4 KV
+### 4.4 调度策略与 NVFP4 KV
 
 shortest-prefill-first 要求前缀缓存开着。我们拿一组长短混合、长请求占比约一成的负载，对比默认策略和新策略的短请求 TTFT p99 与长请求的完成时间：
 
@@ -468,9 +468,9 @@ sglang serve MODEL_PATH --kv-cache-dtype nvfp4 --page-size 64 \
 
 每组记录启动日志里的 max_total_num_tokens、Prefill TTFT、decode 吞吐，再用业务评测集跑一次精度。容量涨了但精度掉了，或者 Prefill 慢到超出 SLO，都要回到 FP8。DeepSeek-V4 一类模型开 Prefill CUDA Graph 时，用 --cuda-graph-prefill-max-context 把上限设到实际部署的上下文长度，对比捕获显存的变化。
 
-# 第 5 章：掉过的坑和我们的看法
+## 第 5 章：掉过的坑和我们的看法
 
-## 5.1 踩过的坑
+### 5.1 踩过的坑
 
 > 💡 **踩过的坑**：**我们以为开了统一内存就省了草稿显存**。融合草稿 KV 有一长串前提，不满足时只在启动日志打一行告警，服务照常起来。现在先搜 fused draft KV disabled，再对比 max_total_num_tokens。
 
@@ -484,7 +484,7 @@ sglang serve MODEL_PATH --kv-cache-dtype nvfp4 --page-size 64 \
 
 > 💡 **踩过的坑**：**给量化模型 refit 时只调了 load_weights**。形状能加载，kernel 读到的布局却是错的。后来用 begin_weight_update 和 end_weight_update 包住整个更新，并确认量化格式支持 refit。
 
-## 5.2 我们的看法
+### 5.2 我们的看法
 
 这个月最该跟的方向是统一寻址。KV、滑窗状态、Mamba 状态和草稿 KV 收进同一套槽位以后，虚拟号、物理号和翻译器就成了公共基础设施。下一步很自然会走到跨实例的缓存归属和压缩后继续复用。存得下只是第一步，难的是迁移以后还能正确地读回来。
 
@@ -494,7 +494,7 @@ sglang serve MODEL_PATH --kv-cache-dtype nvfp4 --page-size 64 \
 
 接下来一个月，我们会盯三件事：统一内存是否开始跨实例。网关是否把 GPU、主机、L3 的分层信号真正用到选路上。新增的 TPOT、存储等待和 DP 不均衡指标能否反馈到自动调度。如果三条同时推进，SGLang 的竞争对象就不只是别的推理引擎，而是 Agent 负载下的内存、缓存和调度基础设施。
 
-# 第 6 章：升级检查和上线核对
+## 第 6 章：升级检查和上线核对
 
 ![从 v0.5.19 升到 v0.5.22，先查这五件事](assets/20-contrib/fig-10.svg)
 
@@ -516,7 +516,7 @@ disaggregation_decode_host_receive_threshold 取值仍在 0 到 1，但 0 和 1 
 
 前十九篇讲的是单台引擎和多副本的每一层机制，这一篇示范的是怎样用这些机制去读一个月的变更：从发行说明找到 PR，从 PR 找到开关，从开关找到启动校验和回退分支，再用 [SGL-03｜上手｜指标与压测：TTFT、TPOT、ITL 与 goodput](./03-bench.md) 的压测方法在自己的负载上验证。主干每个月都会变，这套读法可以一直用下去。下一篇把时间拉长到两年，看 DeepSeek 的开源怎样一步步改写 SGLang，见 [SGL-21｜前沿｜DeepSeek 开源如何改写 SGLang：从 kernel 到 DeepInfer](./21-deepseek.md)。
 
-# 参考文献
+## 参考文献
 
 按正文首次引用顺序编号，资料截至 2026 年 10 月底。提交统计取自 2026-09-15 至 10-26（北京时间）的 git log，主干快照 bc809a3622。源码行号以 sgl-project/sglang 主干提交 8fabf5e 和 v0.5.22 发行版为准。vLLM 的提交统计取自同一窗口的主干 git log，快照 a23fd99，截止时刻与 bc809a3622 对齐，两边都按提交标题关键词归类。除特别说明外，性能数据由项目方或合作方发布，不是独立第三方评测。
 

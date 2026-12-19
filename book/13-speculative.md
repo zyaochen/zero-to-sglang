@@ -14,7 +14,7 @@
 >
 > **代码**：[zero-to-sglang/13-speculative](../13-speculative)。spec_sim.py 实现接受率和加速比公式、rejection sampling、树验证、和 SGLang 同布局的 EAGLE-2 动态树，以及 NGRAM 草稿。resolve_sim.py 移植 --speculative-\* 解析链和 KV 预留计算，adaptive_sim.py 移植 adaptive 投机的 EMA 和迟滞。只用标准库，行号按主干 8fabf5e 核对。
 
-# 导读：结论先行
+## 导读：结论先行
 
 1. **一轮投机解码的收益只看三个数**。每轮期望产出 E = (1 − α^(k+1)) ÷ (1 − α)，加速比 = E ÷ (1 + k·c)。α=0.8、c=0.05 时 k=3 的加速比 2.57，k=8 是 3.09；α=0.6 时最优 k 只有 4，加速比不到 2。α 由草稿的训练数据和实际负载决定，线上从 accept len 反推；k 跟着 α 走，α 不高时猜长只是白算。
 2. **正确的验证规则让输出分布和目标模型完全一样**。贪心时逐层比 argmax；采样时链式草稿用 rejection sampling（接受概率 min(1, p/q)），树形草稿用 target-only 规则（只看目标概率，按兄弟顺序做逆 CDF）。两个 threshold 参数调低以后会多接受，代价是输出分布变了，这一点文档写得很轻，模拟里 TV 距离从 0.002 跳到 0.30。
@@ -30,7 +30,7 @@
 
 **📎 与系列其他文档的分工**：decode 为什么受带宽限制、Roofline 怎么算，见 [SGL-02｜上手｜推理账本：显存、KV 与 Roofline](./02-ledger.md)。验证时为什么能把一棵树塞进一次前向，靠的是 [SGL-10｜原理｜注意力后端：FlashInfer、FA3、Triton、TRTLLM 怎么选、怎么接进 CUDA Graph](./10-attention-backend.md) 讲的注意力后端对自定义 mask 的支持。CUDA Graph 为什么要按 batch 档位捕获，见 [SGL-09｜原理｜Overlap 调度与 CUDA Graph：把 CPU 开销藏到 GPU 后面](./09-overlap-cudagraph.md)，adaptive 的槽位就是按这些档位切的。KV 池和 page size，见 [SGL-07｜原理｜内存池与页表：req_to_token、token_to_kv 与 page size](./07-memory-pool.md)。草稿模型能不能量化，接着 [SGL-12｜原理｜量化：FP8、INT4 与 KV 量化怎么选](./12-quantization.md) 在 5.1 节说。
 
-# 第 1 章 问题：同样开了投机解码，有人快 2 倍，有人变慢
+## 第 1 章 问题：同样开了投机解码，有人快 2 倍，有人变慢
 
 线上常见的情形：
 
@@ -59,9 +59,9 @@
 | adaptive 怎么切 steps，为什么高接受率时升不到顶 | 2.8、4.9、4.10 |
 | 给一个模型和一种负载，该选哪种投机 | 2.9 |
 
-# 第 2 章 原理：猜、验、接受，以及什么时候不该猜
+## 第 2 章 原理：猜、验、接受，以及什么时候不该猜
 
-## 2.1 投机解码的收益来源：decode 阶段的闲置算力
+### 2.1 投机解码的收益来源：decode 阶段的闲置算力
 
 decode 一步只给每个请求算一个 token，GEMM 的形状是 batch × hidden 乘 hidden × hidden，batch 小时算术强度只有 batch 那么大，远低于 H100 BF16 的拐点（989 TFLOPS ÷ 3.35 TB/s ≈ 295 FLOP/字节，对应每次读权重摊给约 295 个 token）[[4]](https://www.nvidia.com/en-us/data-center/h100/)[[5]](https://dl.acm.org/doi/10.1145/1498765.1498785)。
 
@@ -79,7 +79,7 @@ Prometheus 上对应 sglang:spec_accept_length 和 sglang:spec_accept_rate[（me
 
 ![猜得越准，最优的草稿长度越长；α 0.5 时猜 3 个以上反而变慢](assets/13-speculative/fig-02.svg)
 
-## 2.2 验证规则：怎样保证输出分布不变
+### 2.2 验证规则：怎样保证输出分布不变
 
 贪心解码（temperature 0）最简单：目标模型在每个位置取 argmax，和草稿 token 比，相同就接受，不同就停，并用目标的 argmax 作为这个位置的输出。只要目标模型的前向是确定的，投机和不投机的输出逐 token 相同。
 
@@ -99,7 +99,7 @@ EAGLE 的树形草稿用不了 rejection sampling：树里的候选是按草稿�
 
 调低以后两项都更容易满足，accept len 上去了，输出却不再服从 p，等于给目标分布加了一个偏向草稿的扭曲。帮助文本只写了 Lower values accept more aggressively，没写代价；4.3 节的模拟里，threshold_acc=0.5 让一元分布的 TV 距离从 0.0007 变成 0.30。
 
-## 2.3 草稿从哪来：六种来源
+### 2.3 草稿从哪来：六种来源
 
 SGLang 的 SpeculativeAlgorithm 枚举里有 EAGLE、EAGLE3、STANDALONE、NGRAM、FROZEN_KV_MTP、DFLASH、UNO、DSPARK 和 NONE[（spec_info.py:32）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/speculative/spec_info.py#L32)，命令行上的 NEXTN 是 EAGLE 的别名。按草稿来源分，主流的是下面几类。
 
@@ -123,7 +123,7 @@ SGLang 里 MTP 走 EAGLE 的流程：架构在 MTP 名单里（DeepseekV3、V32�
 
 **FR-Spec** 是 EAGLE-2 的一个附加选项，不改草稿的结构。大词表模型（Llama-3 有 12.8 万词）的草稿 lm_head 占了草稿前向的大头，FR-Spec 把草稿的输出限制在高频的 3.2 万个 token 上，lm_head 计算量降约 75%，比 EAGLE-2 再快 1.12 倍左右[[17]](https://arxiv.org/abs/2502.14856)。SGLang 用 --speculative-token-map 指向一个词表文件，草稿前向时用 hot_token_id 把小词表的下标映射回全词表[（eagle_worker_v2.py:763）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/speculative/eagle_worker_v2.py#L763)。EAGLE-3 的草稿自带裁剪过的词表，这个参数对它无效。
 
-## 2.4 EAGLE 的动态树：steps、topk、num_draft_tokens
+### 2.4 EAGLE 的动态树：steps、topk、num_draft_tokens
 
 ![EAGLE 动态树：steps=3、topk=4、ndt=8 时，36 个候选里留 7 个](assets/13-speculative/fig-03.svg)
 
@@ -145,7 +145,7 @@ EAGLE-2 一轮的草稿分三步生成[[11]](https://arxiv.org/abs/2406.16858)�
 
 树宽带来的一个统计陷阱：accept rate 的分母是 num_draft_tokens − 1，可一轮最多只能接受一条路径，也就是最多 steps 个草稿。(3,4,16) 送了 15 个草稿去验证，就算每轮都接受满 3 个，accept rate 也只有 0.2。所以比较不同树形时只看 accept len（每轮产出），再配上每轮耗时；accept rate 只用于同一树形下的纵向对比，比如换了草稿模型、换了负载以后它是升是降。
 
-## 2.5 参数解析链：写下的参数怎样被改写
+### 2.5 参数解析链：写下的参数怎样被改写
 
 --speculative-\* 的入口是 handle_speculative_decoding[（speculative_hook.py:124）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/speculative_hook.py#L124)，它在服务启动、模型配置读完以后执行，按下面的顺序改写参数。
 
@@ -167,7 +167,7 @@ EAGLE-2 一轮的草稿分三步生成[[11]](https://arxiv.org/abs/2406.16858)�
 
 \_handle_ngram 简单得多：同样把 max_running_requests 设成 48。无条件关掉 mixed chunk。topk 设成 --speculative-ngram-max-bfs-breadth（默认 10）。num_draft_tokens 不填时设成 12 并打 WARN。steps 设成 num_draft_tokens ÷ topk。NGRAM 的 topk 和 steps 只是借用了这两个字段来描述匹配树的形状，含义和 EAGLE 不同。
 
-## 2.6 KV 预留和池子：草稿的 KV 记在谁的账上
+### 2.6 KV 预留和池子：草稿的 KV 记在谁的账上
 
 投机解码在 KV 上有两笔开销。第一笔是每步的在途预留：调度器在 decode 前要为每个请求预留这一步可能写入的 KV 槽位，大小由 get_alloc_len_per_decode 给出[（allocation_sizing.py:28）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/allocation_sizing.py#L28)，调度器再乘 2 做双缓冲。page_size=1 或 topk=1 时它是 max(steps·topk, num_draft_tokens)，(3,1,4) 是 4，(3,4,16) 是 16。
 
@@ -181,7 +181,7 @@ EAGLE 草稿只有 1 层，对 32 层的 Llama-3.1-8B 只贵 1/32，KV 池从 41
 
 ![page 大于 1 又开树形草稿时，每步的 KV 预留会放大几十倍](assets/13-speculative/fig-04.svg)
 
-## 2.7 batch 和上下文：验证从免费变昂贵的拐点
+### 2.7 batch 和上下文：验证从免费变昂贵的拐点
 
 ![batch 一大，宽树先亏：验证 token 越过 Roofline 拐点后，猜错的 token 要真算](assets/13-speculative/fig-05.svg)
 
@@ -195,7 +195,7 @@ EAGLE 草稿只有 1 层，对 32 层的 Llama-3.1-8B 只贵 1/32，KV 池从 41
 
 这一节的结论可以直接当规则用：并发越高，num_draft_tokens 越要小，先从宽树退到链，再缩短链，最后关掉投机。验证 token 数 batch × num_draft_tokens 是个好用的尺子，越过两三百就要警惕。
 
-## 2.8 adaptive：按接受率和 batch 自动切 steps
+### 2.8 adaptive：按接受率和 batch 自动切 steps
 
 ![adaptive：按 EMA 接受草稿数在 1 / 3 / 5 / 7 之间切 steps](assets/13-speculative/fig-06.svg)
 
@@ -211,7 +211,7 @@ steps=0 就是不投机，所以默认配置在 batch 64 以上自动关掉投�
 
 切换 steps 要配合 CUDA Graph。草稿和验证的图按 batch 档位和 steps 分别捕获，[SGL-09｜原理｜Overlap 调度与 CUDA Graph：把 CPU 开销藏到 GPU 后面](./09-overlap-cudagraph.md) 讲过 batch 先补齐到不小于它的图尺寸。adaptive 的路由也分两步[（:342）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/speculative/adaptive_spec_params.py#L342)：先把 batch 补齐到 CUDA Graph 尺寸，再找不超过这个尺寸的最大槽位。batch 9 补到 12，落进 8 号槽位；batch 33 补到 48，落进 32 号槽位。起始 steps 不在某个槽位的候选里时，构造函数取候选的中位数，所以 32 号槽位从 1 起步。每个槽位各自维护 EMA，batch 在档位间跳动时互不污染。
 
-## 2.9 投机解码方案选型
+### 2.9 投机解码方案选型
 
 把前面几节合起来，按模型和负载给一个起点。参数写成 (steps, topk, num_draft_tokens)。
 
@@ -228,7 +228,7 @@ steps=0 就是不投机，所以默认配置在 batch 64 以上自动关掉投�
 
 表里的参数只是起点，最终要用 bench_speculative.py 在自己的 prompt 和并发上扫一遍，这是 SGLang 源码和文档都推荐的做法[[1]](https://docs.sglang.io/docs/advanced_features/speculative_decoding)。4.11 节给出完整的命令。
 
-## 2.10 vLLM 的做法
+### 2.10 vLLM 的做法
 
 vLLM 用一个 --speculative-config 的 JSON 配置投机解码，method 可选 ngram、draft_model、suffix、eagle、eagle3、MTP、dflash、dspark，num_speculative_tokens 定草稿长度[[20]](https://docs.vllm.ai/en/latest/features/speculative_decoding/)[[21]](https://github.com/vllm-project/vllm/blob/a23fd9903418de0e1d3757bb23e2f1697eb066f3/vllm/config/speculative.py)。
 
@@ -245,7 +245,7 @@ SGLang 的算法集合与之相近，EAGLE、EAGLE3、NEXTN、STANDALONE、NGRAM
 
 ![同一批算法，两种配置风格](assets/13-speculative/fig-07.svg)
 
-# 第 3 章 源码走读：一轮 EAGLE 投机解码的 18 个落脚点
+## 第 3 章 源码走读：一轮 EAGLE 投机解码的 18 个落脚点
 
 前 7 行是启动时的参数解析和内存规划，后 11 行是运行时一轮投机的路径。
 
@@ -274,11 +274,11 @@ SGLang 的算法集合与之相近，EAGLE、EAGLE3、NEXTN、STANDALONE、NGRAM
 
 投机解码的大部分复杂度来自最后这一步：每个请求接受的长度不一样，KV 释放、位置更新、下一轮草稿的输入都要按请求分别处理。v2 worker 把这些操作尽量放在 GPU 上，配合 overlap 调度，避免每轮一次 CPU 同步。
 
-# 第 4 章 实验：在 CPU 上算接受率、验证分布、建树和解析参数
+## 第 4 章 实验：在 CPU 上算接受率、验证分布、建树和解析参数
 
 三个脚本分工如下。spec_sim.py 管算术和算法：接受率公式、几种验证规则、动态树、Roofline 加速比、NGRAM。resolve_sim.py 管启动时那条解析链和 KV 账。adaptive_sim.py 管运行时切 steps。公式和验证规则是按论文实现的，可以和理论值逐位对账。建树、解析链、KV 预留和 adaptive 是按 8fabf5e 的源码逐行移植的，结果应该和真实启动一致。Roofline 加速比是上限估算，看的是拐点在哪，不是绝对值。
 
-## 4.1 α、k、c 和加速比
+### 4.1 α、k、c 和加速比
 
 ```bash
 cd zero-to-sglang/13-speculative
@@ -315,7 +315,7 @@ python3 spec_sim.py
 
 这个模型有两处简化，读表时要心里有数。其一，假设每个位置的接受概率相同且独立，实际上接受率随位置下降（草稿越往后误差越累积），所以真实的最优 k 比表里略小。其二，c 只计了草稿前向，没计建树、验证后整理 KV、草稿 extend 这些固定开销，它们在 batch 1 时占一轮耗时的一到两成。所以表格适合判断方向和量级，具体值以 4.11 节的压测为准。
 
-## 4.2 从 accept len 反推 α
+### 4.2 从 accept len 反推 α
 
 ```text
 从线上指标反推 α：accept len 是每轮产出 token 数，k = num_draft_tokens - 1（topk=1 链式）
@@ -332,7 +332,7 @@ accept rate 那一列演示了 2.1 节的结论：它随链长单调下降，0.6
 
 ![accept rate 随链长下降，反推出来的 α 几乎不变](assets/13-speculative/fig-08.svg)
 
-## 4.3 验证规则和输出分布
+### 4.3 验证规则和输出分布
 
 ```bash
 python3 spec_sim.py --scenario sampling
@@ -364,7 +364,7 @@ python3 spec_sim.py --scenario sampling
 
 最后两行是 threshold 调低的效果：每轮产出到了顶（4.00，每轮全部接受），TV 从 0.0007 跳到 0.30，相当于输出分布里三成的概率质量被挪了位置，挪到了草稿偏爱的 token 上[（sampling.cuh:81）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/kernels/jit/include/sgl_kernel/speculative/sampling.cuh#L81)。线上它表现为风格变化、复读和多样性下降，而 accept len 指标看起来很漂亮。
 
-## 4.4 动态树：建树、mask 和贪心验证
+### 4.4 动态树：建树、mask 和贪心验证
 
 ```bash
 python3 spec_sim.py --scenario tree
@@ -402,7 +402,7 @@ selected 里的 16 落在第二步的候选里，它的父节点是 parent_list 
 
 从 (3,4,16) 到 (6,4,32)，多验证 16 个 token 只多出 0.26。accept rate 一路从 0.548 掉到 0.073，这完全是口径造成的。(3,1,4) 到 (5,1,6) 几乎没涨，说明这个噪声水平下 α 不高，链再长也是白猜，和 4.1 节的最优 k 规律一致。
 
-## 4.5 batch 和上下文
+### 4.5 batch 和上下文
 
 ```bash
 python3 spec_sim.py --scenario batch
@@ -432,7 +432,7 @@ spec_round_ms 把一轮拆成三段：目标模型验证 batch × ndt 个 token�
 
 8K 上下文那张表整体比 1K 高、而且随 batch 上升，因为读 KV 的固定成本把读权重的比重压低了，验证多出的 token 更显得便宜。真实系统里还有 attention kernel 对树形 mask 的额外开销、CUDA Graph 档位的补齐，真机上的拐点会比 Roofline 来得早一些。
 
-## 4.6 NGRAM 的后缀匹配
+### 4.6 NGRAM 的后缀匹配
 
 ```bash
 python3 spec_sim.py --scenario ngram
@@ -449,7 +449,7 @@ ngram_draft 用当前输出的最后几个 token 去历史（prompt 加已生成
 
 全新文本里找不到匹配，每轮只产出 bonus 那一个 token，等于每步多验证了一堆注定被拒的 token。SGLang 的实现用 C++ trie 记录历史[（ngram_worker.py:76）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/speculative/ngram_worker.py#L76)，支持 BFS 和按频率两种匹配方式，还可以用 --speculative-ngram-external-corpus-path 加载外部语料；原理和这里一样。
 
-## 4.7 参数解析链
+### 4.7 参数解析链
 
 ```bash
 python3 resolve_sim.py
@@ -497,7 +497,7 @@ ROCm + EAGLE topk 1
 
 adaptive + steps 4 直接报错，因为 adaptive 要求起始 steps 在候选并集 [0,1,3,5,7] 里。NGRAM 的 steps=1、topk=10 是 12 ÷ 10 取整得来的，和 EAGLE 的 steps 不是一个意思。ROCm 那条说明同一条命令在 AMD 卡上默认走的是 rejection sampling，和 NVIDIA 卡上的 target-only 不是同一套验证规则，两边的 accept len 不要直接比。
 
-## 4.8 KV 预留和池子
+### 4.8 KV 预留和池子
 
 ```bash
 python3 resolve_sim.py --scenario memory
@@ -526,7 +526,7 @@ Llama-3.1-8B 单卡 H100，KV 池：不开投机 415,401 token；EAGLE 1 层草�
 
 这两笔账合起来给出一条实用规则：DeepSeek 这类默认大 page 的模型，用 MTP 时保持 topk=1；非要宽树，就换到 flashinfer / fa3 / triton 后端，并且用 page 1 或 16，同时检查 max_total_num_tokens 是否还够。
 
-## 4.9 adaptive 的轨迹
+### 4.9 adaptive 的轨迹
 
 ```bash
 python3 adaptive_sim.py
@@ -560,7 +560,7 @@ batch=1，草稿成本 c=0.08（每步草稿相当于目标前向的 8%），三
 
 换到第二段，5 轮之内降回 3，正好是这一段的最优；第三段降到 1，中间偶尔被一段运气好的接受试探回 3，下一次评估又降回来。总效率 1.900，比最好的固定 steps（5，1.790）高 6%。差距不大，因为第一段它没到最优；负载切换越频繁、接受率差距越大，adaptive 的优势越明显。
 
-## 4.10 adaptive 的槽位路由
+### 4.10 adaptive 的槽位路由
 
 ```bash
 python3 adaptive_sim.py --scenario route
@@ -584,7 +584,7 @@ python3 adaptive_sim.py --scenario route
 
 > 💡 **实验记录**：各场景都跑了一遍，又做了三个改动：在 spec_sim.py 的 scenario_tree 里把草稿噪声从 1.6 降到 0.8，看 (3,1,4) 和 (5,1,6) 的 accept len 差距怎么变，再用 4.2 节的方法从 (3,1,4) 的 accept len 反推 α，查表判断最优 k。在 resolve_sim.py 的 CASES 里加一条 DeepSeek-V3 + topk 4 + page 64 + fa3 的命令，确认它能启动，再用 scenario_memory 算它在 8 卡 H200 上的在途预留。在 adaptive_sim.py 里把 1 号槽位的候选改成 [3,5,7]、up_hysteresis 改成 −0.5，看第一段能不能升到 7、第三段会损失多少。命令和期望输出见 [README.md](../13-speculative/README.md)，边界用例见 [test_spec.py](../13-speculative/test_spec.py)。
 
-## 4.11 在真机上校准
+### 4.11 在真机上校准
 
 模拟给的是规则和拐点的位置，上线前在自己的卡、自己的 prompt 上量四样东西：解析结果、接受长度、加速比随并发的曲线、KV 池。
 
@@ -621,9 +621,9 @@ python3 -m sglang.bench_serving --backend sglang --port 30000 \
 
 它测的是静态 batch，适合找每个 batch 档位的最优树形。第 4 步用 bench_serving 在真实到达模式下压测[[22]](https://docs.sglang.io/docs/developer_guide/bench_serving)，--max-concurrency 分别取 1、4、16、64，开关投机两个服务各压一遍，画出加速比随并发的曲线，和 4.5 节的拐点对照。真机上的拐点通常比 Roofline 早，早得太多就用 profiler 看验证那次前向里注意力 kernel 的耗时[[23]](https://docs.sglang.io/docs/developer_guide/benchmark_and_profiling)，树形 mask 在某些后端上会退化成更慢的实现。
 
-# 第 5 章：调过的参数和踩过的坑
+## 第 5 章：调过的参数和踩过的坑
 
-## 5.1 动过的参数
+### 5.1 动过的参数
 
 | 参数 | 默认 | 管什么 | 什么时候动它 |
 |-|-|-|-|
@@ -643,7 +643,7 @@ python3 -m sglang.bench_serving --backend sglang --port 30000 \
 
 参数的完整说明见 Server Arguments[[24]](https://docs.sglang.io/docs/advanced_features/server_arguments)。调参顺序上，投机解码排在量化和 KV 池之后、并发和 CUDA Graph 之前：先定模型精度，算出 KV 池能装多少 token，再决定树形，最后按树形重新确认 max_running_requests 和 cuda_graph_max_bs，整体流程见 Hyperparameter Tuning[[25]](https://docs.sglang.io/docs/advanced_features/hyperparameter_tuning)。树形改了以后 CUDA Graph 要按 batch × num_draft_tokens 重新捕获，启动时间和显存占用都会变，上线前要连同这两项一起量。
 
-## 5.2 踩过的坑
+### 5.2 踩过的坑
 
 > 💡 **踩过的坑**：三个树参数我们只写了一个。只写 --speculative-eagle-topk 4 会在 \_handle_eagle_family 的断言上崩，报错没有任何说明。现在要么三个都不写走自动选参，要么三个都写，写之前先用 resolve_sim.py 过一遍。
 
@@ -665,7 +665,7 @@ python3 -m sglang.bench_serving --backend sglang --port 30000 \
 
 > 💡 **踩过的坑**：拿 AMD 卡和 NVIDIA 卡的 accept len 直接比。ROCm 默认走 rejection sampling，CUDA 默认走 target-only，同一条命令两边的验证规则不同，接受长度也不同。
 
-## 5.3 我们的看法
+### 5.3 我们的看法
 
 投机解码在 SGLang 里已经是一项工程上成熟的功能：验证规则无损，建树、验证、KV 整理都在 GPU 上，配合 overlap 调度没有每轮的 CPU 同步。它难用的地方在参数面：三个树参数、两个验证开关、adaptive、page size、后端之间有十几条约束，违反时有的报错、有的改写、有的静默关掉。我们的做法和量化那篇一样，先把命令喂给 resolve_sim.py，把结果和启动日志的那几行对上，再开始压测。推理引擎里最贵的错误是那些不报错的配置错误，这一篇的解析链就是典型。
 
@@ -673,7 +673,7 @@ python3 -m sglang.bench_serving --backend sglang --port 30000 \
 
 关于高并发，我们的判断是保守一些更好。Roofline 估算给的是上限，真机的拐点来得更早，而线上并发的波动会让一个固定树形在一天里的不同时段表现完全不同。topk=1 的链加 adaptive 是目前最稳的默认：低并发时猜长，高并发时自动退到 0。宽树留给延迟敏感、并发可控的服务，比如单用户的代码助手。无论哪种，我们上线前都有一条开关投机的加速比随并发曲线，没有这条曲线的投机配置不上生产。
 
-# 第 6 章：上线核对和下一步
+## 第 6 章：上线核对和下一步
 
 > 📌 **上线前逐条核对**
 > - 在启动日志里 grep 过 reset to 48、is adjusted、adaptive disabled、Mixed chunked prefill is disabled，每一行的原因都查清了，最终参数和预期一致
@@ -689,7 +689,7 @@ python3 -m sglang.bench_serving --backend sglang --port 30000 \
 
 下一步：[SGL-14｜原理｜HiCache：显存、主机内存、远端存储三层 KV 缓存](./14-hicache.md) 讲 HiCache。前面几篇都假设 KV 只住在 GPU 显存里，显存一满，RadixAttention 的前缀缓存就只能驱逐。HiCache 把 KV 分层放到主机内存和远端存储，命中时再搬回来，多轮对话和长系统提示词的服务可以缓存远超显存的前缀。会讲三层缓存怎么组织、写回和预取怎么调度、什么时候搬运比重算更贵。
 
-# 参考文献
+## 参考文献
 
 按正文首次引用顺序编号，资料截至 2026 年 10 月底。源码以 sgl-project/sglang 主干提交 8fabf5e（2026 年 10 月 28 日）和 v0.5.22 发行版为准。
 

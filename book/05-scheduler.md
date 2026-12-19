@@ -2,7 +2,7 @@
 
 > 🎯 <p>**遇到的问题**：[SGL-04｜原理｜请求旅程：从 HTTP 到流式返回](./04-request-path.md) 把调度进程当成黑箱，这一篇把箱子打开。调度器每一轮只回答一个问题：这一步 GPU 跑什么，是从 waiting 队列挑一批新请求做 prefill，还是让 running 里的请求各走一个 token。答案取决于三本账：KV 池还剩多少，这一批的算力预算还剩多少，running 里的请求将来还要占多少 KV。</p><p>第三本没人算得准，因为谁也不知道请求会在第几个 token 碰到 EOS。SGLang 用一个会衰减、会被打回去的系数 new_token_ratio 去猜。猜松了，KV 撑爆，只能把在跑的请求退回去重算；猜紧了，KV 空着，队列越排越长。</p><p>**主线**：调度器每一轮只决定一件事：这一步 GPU 跑哪些 token；准入、排序和抢占都是在为这个决定记账。</p><p>**读完这一篇**：能读懂 Prefill batch、Decode batch、KV cache pool is full 三类日志，给定池子状态算出某条请求为什么没进来。能说清 fcfs、lpm、dfs-weight 各适合什么负载，按 token usage 和 retract 频率调 schedule_conservativeness，开优先级调度前估出被抢占的代价。</p><p>**代码**：<a href="../05-scheduler">zero-to-sglang/05-scheduler</a>。sim_scheduler.py 只用标准库，在 CPU 上复刻两条队列、PrefillAdder 的预算、四种排序策略、chunked 续跑、radix 前缀树、ratio 衰减与 retract、优先级抢占，日志格式和线上逐字段一致。行号按主干 8fabf5e 核对。</p>
 
-# 导读：结论先行
+## 导读：结论先行
 
 1. **每一轮 prefill 优先**。get_next_batch_to_run 先试着凑一个 prefill 批，凑出来就跑 prefill，凑不出来才轮到 decode。所以 decode 并不是每轮都跑，waiting 里只要还有能准入的请求，running 就得等这一步。
 2. **准入只看一个数**。remaining_total 等于空闲加可驱逐再减去已承诺。已承诺有两部分：在跑请求的剩余输出乘 ratio，以及本批已收请求的输入加输出预留。新请求的「输入 + min(max_new_tokens, 4096) + 1 页」必须严格小于它，否则返回 NO_TOKEN。
@@ -16,7 +16,7 @@
 
 **📎 与系列其他文档的分工**：请求怎么进调度进程、结果怎么回到客户端，见 [SGL-04｜原理｜请求旅程：从 HTTP 到流式返回](./04-request-path.md)。chunked_prefill_size 取多大、长 prompt 对 ITL 的冲击，留给 [SGL-06｜原理｜Chunked prefill：切块大小、mixed chunk 与 TTFT / ITL 的取舍](./06-chunked-prefill.md)。req_to_token 和 token_to_kv 两级池子怎么分配，留给 [SGL-07｜原理｜内存池与页表：req_to_token、token_to_kv 与 page size](./07-memory-pool.md)。radix 树的匹配、加锁、驱逐，留给 [SGL-08｜原理｜RadixAttention：基数树的匹配、插入、加锁与驱逐](./08-radix-attention.md)。这一篇的参数怎么和别的参数一起按顺序调，留给 [SGL-17｜实战｜参数调优手册：从日志倒推配置](./17-tuning.md)。
 
-# 第 1 章 问题：调度日志里的反直觉现象
+## 第 1 章 问题：调度日志里的反直觉现象
 
 我们第一次盯 SGLang 的运行日志时，困惑几乎都落在调度器身上：
 
@@ -38,9 +38,9 @@
 | 长 prompt 被切开后怎么接着算、会不会被饿死 | 2.5 |
 | 优先级调度什么时候真的抢占、代价多大 | 2.6 |
 
-# 第 2 章 原理：一轮循环、一个预算、一条锯齿
+## 第 2 章 原理：一轮循环、一个预算、一条锯齿
 
-## 2.1 一轮循环：prefill 优先，decode 补位
+### 2.1 一轮循环：prefill 优先，decode 补位
 
 [scheduler.py:2029](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler.py#L2029) 的 event_loop_normal 每一轮做四件事：从 ZMQ 抽干新请求，选出这一步要跑的批，跑前向，处理结果。新请求经 [\_add_request_to_queue](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler.py#L3540) 校验优先级和队列上限（max_queued_requests，默认不限）后追加到 waiting 队尾，同时记下 wait_queue_entry_time，这个时间戳后面在优先级抢占里还会用到。
 
@@ -57,7 +57,7 @@
 
 prefill 优先是 Orca 迭代级调度的直接延续：每个前向步都重新决定批里有谁，新请求不必等整批结束[[1]](https://www.usenix.org/conference/osdi22/presentation/yu)。代价也很清楚，关掉 mixed chunk（默认关）时 prefill 和 decode 分属不同的批，跑 prefill 的那一步，running 里所有请求都停一拍，它们的 ITL 被这一步的 prefill 时长拉长。chunked prefill 把长 prompt 切成多段，正是为了限制这一拍的长度，Sarathi-Serve 把这类做法系统化成「不停顿的批」[[2]](https://arxiv.org/abs/2403.02310)，细节在 SGL-06。
 
-## 2.2 准入预算：remaining_total 一个数说了算
+### 2.2 准入预算：remaining_total 一个数说了算
 
 凑批的主体是 [\_get_new_batch_prefill_raw](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler.py#L4139)。它先过几道早退：running 已满（batch_is_full）或 waiting 为空且没有 chunked_req，直接返回；[get_num_allocatable_reqs](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler.py#L4087) 算出的可用行数小于等于 0，也返回。行数取 max_running_requests 减去 running 条数，再和 req_to_token 池的空行数取小。过了这几关，先 calc_priority 给 waiting 排序，再构造 PrefillAdder，逐条往里装。
 
@@ -88,7 +88,7 @@ admit           = total_tokens < remaining_total
 
 由此可以得出两个在生产上很实用的推论。其一，新请求的输出预留在准入那一刻按全额计，进了 running 才按 ratio 打折。客户端习惯把 max_tokens 写成 8192 或更大，每条请求准入时都按 4096 预留，单批能放进来的条数被压得很低；我们遇到过 KV 空着、队列很长、每批 #new-seq 只有个位数的情况，最后查出来是请求里的 max_tokens。其二，fcfs 下队首一条超长请求拿不到预算时，后面的短请求也一起等，这是公平性换来的队首阻塞。
 
-## 2.3 排序策略：fcfs、lpm、dfs-weight 差在哪
+### 2.3 排序策略：fcfs、lpm、dfs-weight 差在哪
 
 [calc_priority](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/schedule_policy.py#L213) 在每次凑批前给 waiting 排序。默认 --schedule-policy 是 fcfs（[schedule.py:86](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/schedule.py#L86)），可选值还有 lpm、dfs-weight、lof、random、priority、routing-key、hrrn、shortest-prefill-first。按是否需要前缀匹配分两类：
 
@@ -112,7 +112,7 @@ lpm 用批内去重解决这个问题，见 [\_compute_prefix_matches](https://g
 
 模拟器在三种负载上跑了一遍，数字见第 4 章。结论先放在这里：同组扎堆到达时 lpm 命中率 61.7%，fcfs 和 dfs-weight 都是 11.1%。各组轮流到达时 fcfs 反而略好，因为第一批天然每组一条。队列 400 条时 lpm 前几轮退回 fcfs，差距缩到 4 个百分点。跑完这组对照，我们养成了一个习惯：选策略之前，先看清楚自己的到达模式。
 
-## 2.4 new_token_ratio 与 retract：一条锯齿
+### 2.4 new_token_ratio 与 retract：一条锯齿
 
 ratio 由 [NewTokenRatioTracker](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler_components/new_token_ratio_tracker.py#L14) 管，三个数在启动时定好：
 
@@ -144,7 +144,7 @@ decay = (init - min) / 600                          # SGLANG_NEW_TOKEN_RATIO_DEC
 
 vLLM 论文讨论过另一条路：显存不够时把被抢占请求的 KV 换出到 CPU 而不是重算，两者的取舍取决于 PCIe 带宽和重算长度[[7]](https://arxiv.org/abs/2309.06180)。SGLang 在单机模式下选重算，PD 分离的 decode 端才把被退请求的 KV 备份到 host（release_req 里 disaggregation_mode 为 decode 的分支）。
 
-## 2.5 chunked 续跑：截断的请求不会被饿死
+### 2.5 chunked 续跑：截断的请求不会被饿死
 
 被截断的请求成为 self.chunked_req，同一时刻只有一个。下一轮在 get_next_batch_to_run 开头先 checkpoint 它已算好的部分，然后在 PrefillAdder 里第一个处理它，走 [add_chunked_req](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/schedule_policy.py#L1150)。这里的预算规则和普通请求不同：
 
@@ -157,7 +157,7 @@ return available if available > 0 else chunk_limit
 
 remaining_total 小于等于 0 时，它照样拿一整块 chunk 往前算。道理在注释里：半截请求已经占着 KV，只有把 prompt 算完、生成完才能释放，卡住它只会让 KV 永远还不回来。截断的段不预留输出，最后一段才把 max_new_tokens 加进承诺。中间段不采样，TTFT 记在最后一段算完那一刻。切多大、切几段对 TTFT 和 ITL 的影响，SGL-06 专门做对比实验。
 
-## 2.6 优先级抢占：只在行数用满时发生
+### 2.6 优先级抢占：只在行数用满时发生
 
 --enable-priority-scheduling 打开后，fcfs 先按 priority 排再按到达顺序排，默认数值越大越优先（--schedule-low-priority-values-first 可以反过来），抢占默认随之打开（[scheduler.py:1472](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler.py#L1472)）。
 
@@ -174,7 +174,7 @@ remaining_total 小于等于 0 时，它照样拿一整块 chunk 往前算。道
 
 跨实例的系统有更便宜的做法。Llumnix 在多个推理实例之间迁移请求的 KV，用迁移代替抢占重算，让高优先级请求在别的实例上腾出空间[[8]](https://arxiv.org/abs/2406.03243)。单实例的 SGLang 没有迁移这条路，抢占的成本最终由被抢的低优先级请求承担。
 
-## 2.7 vLLM 的做法
+### 2.7 vLLM 的做法
 
 vLLM v1 的调度器不分 prefill 轮和 decode 轮，每一步只有一个 token 预算 max_num_batched_tokens 和一个行数上限 max_num_seqs。它先给 running 队列里的请求排上本步要算的 token，decode 天然排在前面，剩余预算再从 waiting 队列取新请求[[9]](https://github.com/vllm-project/vllm/blob/a23fd9903418de0e1d3757bb23e2f1697eb066f3/vllm/v1/core/sched/scheduler.py)。排序策略只有 fcfs 和 priority 两种。SGLang 的策略多得多，默认 fcfs，还有按前缀命中排序的 lpm、dfs-weight，以及本月新增的 shortest-prefill-first。
 
@@ -189,7 +189,7 @@ vLLM v1 的调度器不分 prefill 轮和 decode 轮，每一步只有一个 tok
 
 ![一个预算对两个预算，两种排序对九种](assets/05-scheduler/fig-04.svg)
 
-# 第 3 章 源码走读：调度一轮的 20 个落脚点
+## 第 3 章 源码走读：调度一轮的 20 个落脚点
 
 按一轮循环里被调用的顺序排。行号对应主干 8fabf5e，链接直达。
 
@@ -216,11 +216,11 @@ vLLM v1 的调度器不分 prefill 轮和 decode 轮，每一步只有一个 tok
 | 19 | [common.py:271 checkpoint_kv_cache](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/common.py#L271) | prefill 段算完插进树、推进 prefix_len；调用点在 batch_result_processor.py:394 和 :495 |
 | 20 | [metrics_reporter.py:754](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler_components/metrics_reporter.py#L754) | Prefill batch 日志；:963 是 Decode batch，默认每 40 步一条 |
 
-# 第 4 章 实验：在 CPU 上把调度器跑起来
+## 第 4 章 实验：在 CPU 上把调度器跑起来
 
 模拟器是单线程、无 overlap、page_size 为 1，单步耗时借用 SGL-03 的 Roofline 模型，KV 池容量借用 SGL-02 的账本，时间数字只用来排序和对比。准入、排序、retract、抢占的判定逻辑按源码逐条复刻，日志字段和线上一致，可以拿线上日志来对照着读。
 
-## 4.1 共享前缀、同组扎堆：三种策略差多少
+### 4.1 共享前缀、同组扎堆：三种策略差多少
 
 ```bash
 cd zero-to-sglang/05-scheduler
@@ -239,7 +239,7 @@ python3 sim_scheduler.py --scenario policy
 
 fcfs 每批塞 8 条同组请求，8192 token 刚好用满 chunk，前缀在批内被算 8 遍，128 条请求几乎每组都这样，新算 token 是理想下限的 4 倍。lpm 第一批同样是 8 条、命中 0，从第二批起去重生效：日志里第二批是 #new-seq 30、#cached-token 25600，同一个 8192 的 chunk 装进了将近 4 倍的请求。TTFT 均值和总时长都减半。dfs-weight 和 fcfs 的每一个数都相同，印证了 2.3 的分析。
 
-## 4.2 换个到达顺序，再把队列拉长
+### 4.2 换个到达顺序，再把队列拉长
 
 ```bash
 python3 sim_scheduler.py --scenario policy --interleaved
@@ -259,7 +259,7 @@ python3 sim_scheduler.py --scenario policy --num 400
 
 轮流到达时，fcfs 的第一批天然每组一条，后面全部命中，命中率 76.4%，比 lpm 还高一点，lpm 的去重在这里只是多余的开销。队列拉到 400 条后，lpm 前几轮因为超过 128 条直接按 fcfs 排，等队列消化到 128 以下才开始按前缀排，和 fcfs 的差距从 50 个百分点缩到 4 个。从那以后，压测共享前缀负载时至少用默认和 --interleaved 两种到达顺序各跑一遍，再看并发量把队列推到多深。
 
-## 4.3 conservativeness 0.3、1.0、1.3
+### 4.3 conservativeness 0.3、1.0、1.3
 
 ```bash
 python3 sim_scheduler.py --scenario ratio
@@ -281,7 +281,7 @@ conserv  ratio初值  ratio最低  retract次     退回请求   重算token dec
 
 retract 日志里 ratio 每次从 0.13 左右被抬到 0.29 以上，这就是图里锯齿的齿。这个负载的输出长度和 max_new_tokens 同量级，ratio 低估得厉害；换成 max_new_tokens 给 4096、实际只生成几百的聊天负载，0.3 才是正确答案。
 
-## 4.4 优先级抢占：关和开
+### 4.4 优先级抢占：关和开
 
 ```bash
 python3 sim_scheduler.py --scenario priority
@@ -300,7 +300,7 @@ python3 sim_scheduler.py --scenario priority
 
 8 行全被低优先级占满，关掉抢占时高优先级请求要等到最后一条低优先级请求结束，TTFT 8.2 秒。打开后 0.5 秒到达当场抢占 req 7，TTFT 0.02 秒。req 7 在 1.006 秒回来，#cached-token 2048 说明它的 prompt 还在树里，只重算了生成过的 5 个 token；代价是它的完成时间推迟到 9.14 秒。把 KV 池调小让驱逐发生，可以看到重算量变成整段。
 
-## 4.5 对着日志读准入
+### 4.5 对着日志读准入
 
 ```bash
 python3 sim_scheduler.py --workload random --num 400 --out 1024 --max-total-tokens 120000 \
@@ -322,9 +322,9 @@ python3 sim_scheduler.py --workload random --num 400 --out 1024 --max-total-toke
 
 > 💡 **实验记录**：五个实验各跑了一遍，又做了三个改动：把 --max-total-tokens 降到 60000 跑优先级场景，被抢请求的 #cached-token 变成了 0。把 4.5 的 --out 改成 4096，每批 #new-seq 明显掉下来。给 4.1 加 --schedule-policy lof 做对照。命令和期望输出见 [README.md](../05-scheduler/README.md)，实现见 [sim_scheduler.py](../05-scheduler/sim_scheduler.py)，文件头注释列了每个函数对应的源码行。
 
-# 第 5 章：调过的参数和踩过的坑
+## 第 5 章：调过的参数和踩过的坑
 
-## 5.1 动过的参数
+### 5.1 动过的参数
 
 | 参数或环境变量 | 默认 | 管什么 | 什么时候动它 |
 |-|-|-|-|
@@ -342,7 +342,7 @@ python3 sim_scheduler.py --workload random --num 400 --out 1024 --max-total-toke
 | SGLANG_NEW_TOKEN_RATIO_DECAY_STEPS | 600 | ratio 从初值降到下限的步数 | 负载输出长度稳定时一般不动 |
 | SGLANG_RETRACT_DECODE_STEPS | 20 | retract 后给留下的请求留几步余量 | 一般不动 |
 
-## 5.2 踩过的坑
+### 5.2 踩过的坑
 
 > 💡 **踩过的坑**：我们一开始把 max_tokens 写满，当成安全默认。准入时输出预留按 min(max_tokens, 4096) 全额计，写满的请求一条顶别人好几条。后来客户端按业务给了一个贴近实际的上限，单批 #new-seq 明显变大。
 
@@ -356,13 +356,13 @@ python3 sim_scheduler.py --workload random --num 400 --out 1024 --max-total-toke
 
 > 💡 **踩过的坑**：拿 token usage 高当扩容信号。后来想明白，usage 高于 0.9 说明 KV 用得充分，是健康的状态。现在扩容看 #queue-req 的趋势和 TTFT 的 SLO，官方文档给的经验是队列在 100 到 2000 之间算正常运转。
 
-## 5.3 我们的看法
+### 5.3 我们的看法
 
 读完调度器，最值得学的是它怎么对待不确定性。输出长度在请求结束前不可知，SGLang 没有去做预测模型，用的是一个只有三个参数的反馈环：没出事就逐步放松，出了事按实际消耗一次性收紧。这个环便宜、可解释、出问题时日志里每个数字都对得上，代价是锯齿和偶发的重算。很多自研引擎在这里做过长度预测，效果高度依赖负载分布，换个业务就要重训；我们更倾向于先把反馈环调好，预测留给路由层去做。
 
 另一个感受是，大部分「调度策略」的收益取决于负载形状，策略本身反倒次要。fcfs 和 lpm 谁好，取决于到达顺序；conservativeness 取多少，取决于 max_new_tokens 和实际输出之比。模拟器能在几秒钟里把这些对照跑出来，比在 GPU 上一档一档压测便宜得多，上线前先用线上请求的长度分布喂一遍，能省掉大半试错。
 
-# 第 6 章：上线核对和下一步
+## 第 6 章：上线核对和下一步
 
 > 📌 **上线前逐条核对**
 > - 讲得清一轮循环的顺序：stash chunked、合并上轮 prefill、filter、prefill 优先，无 prefill 时跑 decode
@@ -379,7 +379,7 @@ python3 sim_scheduler.py --workload random --num 400 --out 1024 --max-total-toke
 
 下一步：[SGL-06｜原理｜Chunked prefill：切块大小、mixed chunk 与 TTFT / ITL 的取舍](./06-chunked-prefill.md) 专讲 chunked prefill。本篇里 rem_chunk_tokens 一直被当作给定的数，下一篇要回答它该取多大：长 prompt 怎么在 prefill 的那一拍里拖慢所有 decode，切块大小怎么在 TTFT 和 ITL 之间换，Sarathi 和 DeepSpeed-FastGen 各给了什么答案。
 
-# 参考文献
+## 参考文献
 
 按正文首次引用顺序编号，资料截至 2026 年 10 月底。源码以 sgl-project/sglang 主干提交 8fabf5e（2026 年 10 月 28 日）和 v0.5.22 发行版为准。
 

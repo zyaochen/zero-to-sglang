@@ -1,6 +1,6 @@
 # SGL-24 混合 GDN 模型离线账本
 
-[![在 Colab 中打开](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/zyaochen/zero-to-sglang/blob/main/colab/24-qwen-hybrid-deploy.ipynb)　CPU 练习和单元测试可以直接在 Colab 里跑。
+[![在 Colab 中打开](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/zyaochen/zero-to-sglang/blob/main/colab/24-qwen38-27b-deploy.ipynb)　CPU 练习和单元测试可以直接在 Colab 里跑。
 
 对应文档：[book/24-qwen38-27b-deploy.md](../book/24-qwen38-27b-deploy.md)（SGL-24｜实战｜Qwen3.8-27B：混合 GDN 视觉模型的 SGLang 部署）。
 

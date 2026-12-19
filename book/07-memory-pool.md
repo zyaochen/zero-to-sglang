@@ -2,7 +2,7 @@
 
 > 🎯 <p>**遇到的问题**：[SGL-06｜原理｜Chunked prefill：切块大小、mixed chunk 与 TTFT / ITL 的取舍](./06-chunked-prefill.md) 切出的每块 prefill、[SGL-05｜原理｜调度器：waiting、running 与 KV 预算](./05-scheduler.md) 的每步 decode，最后都落到同一个动作：给新 token 找几个 KV 槽位，再把槽位号记到请求名下。SGLang 用两张表做这件事。req_to_token 是 int32 二维表，一行一条请求，第 j 列存第 j 个 token 的槽位号。</p><p>token_to_kv 是按槽位编号的 KV 大数组，每层一份。中间夹着一个分配器，page_size=1 时按槽位发，大于 1 时按页发。这一篇逐行拆开两张表和分配器，回答线上遇到的三个问题：KV 池的 token 数怎么算出来，四种内存报错各是谁抛的，--page-size 该不该调、调大以后丢了什么。</p><p>**主线**：所有 KV 最终都落到一个槽位号上；两张表加一个分配器，决定了池子有多大、碎片有多少、报错从哪来。</p><p>**读完这一篇**：能看着 req_to_token 的一行说清 KV 散在哪些页，从启动日志反推池子容量和 req_to_token 的显存占用。碰到四类内存报错时知道该动哪个参数，能按自己的长度分布估出 page size 调到 16 或 64 的得失。</p><p>**代码**：<a href="../07-memory-pool">zero-to-sglang/07-memory-pool</a>。sim_mempool.py 只用标准库，逐行复刻 ReqToTokenPool、TokenAllocator 和 PagedAllocator，覆盖三段式 alloc_extend、跨页取页、按页归还、前缀树整页截断和 need_sort，另带 page size 扫描、碎片统计和四类报错复现。KV 池容量沿用 SGL-02 的账本，行号按主干 8fabf5e 核对。</p>
 
-# 导读：结论先行
+## 导读：结论先行
 
 1. **两张表，一次间接寻址**。请求先拿到 req_to_token 的一行（req_pool_idx），行里每格是一个槽位号，槽位号直接索引 k_buffer 和 v_buffer。attention 后端从这张表里取索引，KV 在物理上不需要连续。
 2. **CUDA 上默认按槽位发。**--page-size 不设时 CUDA 取 1，空闲表就是 1 到 N 的槽位号；FlashMLA、TRTLLM、Intel XPU、MUSA 等后端会把它强制改成 32、64 或 128，日志里只有一行 warning。
@@ -16,7 +16,7 @@
 
 **📎 与系列其他文档的分工**：调度器怎么按 KV 余量决定收不收请求、什么时候 retract，见 [SGL-05｜原理｜调度器：waiting、running 与 KV 预算](./05-scheduler.md)。前缀树怎么匹配、加锁、驱逐，这一篇只讲它和分配器的交界，细节留给 [SGL-08｜原理｜RadixAttention：基数树的匹配、插入、加锁与驱逐](./08-radix-attention.md)。CUDA Graph 为什么需要第 0 行和第 0 页做 padding，留给 [SGL-09｜原理｜Overlap 调度与 CUDA Graph：把 CPU 开销藏到 GPU 后面](./09-overlap-cudagraph.md)。各个 attention 后端怎么读页表，留给 [SGL-10｜原理｜注意力后端：FlashInfer、FA3、Triton、TRTLLM 怎么选、怎么接进 CUDA Graph](./10-attention-backend.md)。KV 用 FP8 存能多装多少，留给 [SGL-12｜原理｜量化：FP8、INT4 与 KV 量化怎么选](./12-quantization.md)。GPU 池子之外再挂一层 CPU 和远端存储，留给 [SGL-14｜原理｜HiCache：显存、主机内存、远端存储三层 KV 缓存](./14-hicache.md)。PD 分离时 KV 怎么按页跨机搬，留给 [SGL-15｜原理｜PD 分离：prefill 和 decode 拆到两组卡上](./15-pd-disagg.md)。
 
-# 第 1 章 问题：KV 池明明还有空，请求却进不来
+## 第 1 章 问题：KV 池明明还有空，请求却进不来
 
 线上常见的情形：
 
@@ -41,9 +41,9 @@
 | 不分页的路线（vAttention）和 SGLang 的 KvVmmArena | 2.9 |
 | mini-sglang 和课程里的简化版差在哪 | 2.10 |
 
-# 第 2 章 原理：从请求到行、槽位与页的映射
+## 第 2 章 原理：从请求到行、槽位与页的映射
 
-## 2.1 分页的动机与代价
+### 2.1 分页的动机与代价
 
 早期的推理系统给每条请求按最大长度预留一段连续显存。请求实际生成多长事先不知道，于是预留量远大于用量；不同请求的预留段之间还会留下放不下新请求的空洞。vLLM 的论文把浪费拆成三类：为未来 token 预留的、预留段内没用满的内部碎片、段与段之间的外部碎片。他们测得当时的系统里只有 20.4% 到 38.2% 的 KV 显存真正存着 token 状态，PagedAttention 把这个比例提到 96.3%，同样延迟下吞吐提高 2 到 4 倍[[1]](https://arxiv.org/abs/2309.06180)。
 
@@ -51,7 +51,7 @@ PagedAttention 借的是操作系统虚拟内存的思路：KV 按固定大小�
 
 SGLang 的做法同源，命名不同。块表在 SGLang 里叫 req_to_token，存的是槽位号而不是块号；块叫页，大小由 --page-size 决定。page_size=1 是一个极端：每个 token 自成一页，没有内部碎片，也就没有「块表」和「token 表」的区别，req_to_token 本身就是页表。
 
-## 2.2 两级映射：ReqToTokenPool 和 KV 池
+### 2.2 两级映射：ReqToTokenPool 和 KV 池
 
 ReqToTokenPool 是一张 int32 表，形状 (size + 1, context_len + 4)，size 就是 max_running_requests[（memory_pool.py:376）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/memory_pool.py#L376)。第 0 行留给 CUDA Graph 的 padding 请求，真实请求从第 1 行开始。行的分配很简单：空闲行是一个 Python 列表，alloc_rows 从尾部弹出，free_rows 还回尾部，所以刚释放的行最先被复用；每次分配 generation 加一，用来识别同一行上先后住过的请求。
 
@@ -63,7 +63,7 @@ FlashAttention 后端的页表就是 req_to_token[:, ::ps] // ps：每隔 ps 列
 
 上面那张图里，A 占第 3 行，10 个 prompt token 写在槽位 4 到 13，decode 三步又写了 14、15、28；B 占第 4 行，槽位 16 到 25。按页看，A 的页表是 [1, 2, 3, 7]，B 是 [4, 5, 6]。槽位 28 跳到了页 7，是因为 decode 第 3 步时 A 的页 3 刚好写满，要一页新的，而页 6 已经在上一步被 B 拿走。
 
-## 2.3 分配器：按槽位发，还是按页发
+### 2.3 分配器：按槽位发，还是按页发
 
 page_size=1 时用 TokenToKVPoolAllocator。空闲表初始化为 arange(1, size + 1)，槽位 0 留给 padding；alloc 从表头切走 need_size 个，free 把槽位接回表尾[（allocator/token.py:28）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/allocator/token.py#L28)。没有页的概念，也没有对齐，一条请求的槽位可以散落在任何地方。
 
@@ -83,7 +83,7 @@ decode 每条请求只写一个 token，位置是 seq_len − 1。(seq_len − 1
 
 调度器不会等分配器报错才处理。每轮 decode 之前，check_decode_mem 先算下一步要多少槽位：kv_committed_len % ps == 0 的请求各要一整页，其余为 0[（schedule_batch.py:3410）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/schedule_batch.py#L3410)；再交给分配器看空闲加可驱逐够不够[（:3439）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/schedule_batch.py#L3439)。不够就 retract_decode 把一部分请求退回 waiting[（:3458）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/schedule_batch.py#L3458)，[SGL-05｜原理｜调度器：waiting、running 与 KV 预算](./05-scheduler.md) 讲过这条路径。真正抛出 Decode out of memory 的情况，通常是绕过了这个检查的代码路径[（allocation.py:572）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/allocation.py#L572)。
 
-## 2.4 释放：哪些槽位还给分配器，哪些进树
+### 2.4 释放：哪些槽位还给分配器，哪些进树
 
 请求结束时调 release_kv_cache[（mem_cache/common.py:418）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/common.py#L418)。开着前缀缓存时，这条请求的 KV 先交给前缀树，树按整页截断 key：RadixKey.page_aligned 把长度向下取整到 ps 的倍数[（radix_cache.py:147）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/radix_cache.py#L147)，尾部 len % ps 个 token 不进树，它们的槽位直接还给分配器。为 decode 多分配、还没写的部分由 \_release_overallocated_kv_indices 按 ceil_align 归还[（:465）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/common.py#L465)。
 
@@ -93,7 +93,7 @@ decode 每条请求只写一个 token，位置是 seq_len − 1。(seq_len − 1
 
 ps=16 时同一个流程就不一样了。A 的 13 个 token 不满一页，进树 0 个，13 个槽位全部归还；C 的系统提示词命中 0 个，11 个 token 全部重算。这就是「比一页短的前缀命中不了」的最小例子。
 
-## 2.5 page size 的选择：论文与模拟
+### 2.5 page size 的选择：论文与模拟
 
 vLLM 论文专门做过块大小的消融。块太小，kernel 每次读的 KV 太少，GPU 的并行度用不满；块太大，内部碎片变多，前缀共享的粒度变粗。ShareGPT 这类长对话上 16 到 128 表现都不错，Alpaca 这类短请求上 16 和 32 最好，再大就明显变差，所以 vLLM 默认取 16[[1]](https://arxiv.org/abs/2309.06180)。zero-to-sglang 课程第 7 章的说法相同：常见实现用 16，再按负载评估 32 或 64[[2]](https://github.com/datawhalechina/zero-to-sglang)。
 
@@ -107,7 +107,7 @@ SGLang 在 CUDA 上默认取 1，比 vLLM 更激进地放弃了大页。原因�
 
 另一侧的收益在长上下文时最明显。Qwen3-8B 的 context_len 是 40960，ps=1 时一条满长请求的页表有 40964 项，ps=64 时 641 项，attention 每一步读的索引少了 64 倍。decode 取页从每步一次变成 64 步一次，分配器和 Triton kernel 的调用次数随之下降。PD 分离和 HiCache 按段搬 KV，页越大段越少。
 
-## 2.6 很多时候 page size 由不得自己
+### 2.6 很多时候 page size 由不得自己
 
 --page-size 的帮助文本只有一句「The number of tokens in a page」，不设时为 None[（fields/schedule.py:143）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/schedule.py#L143)。实际取值在参数解析的后处理里决定，几个 attention 后端会直接覆盖用户的值[（overrides.py:1144）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/overrides.py#L1144)：
 
@@ -120,7 +120,7 @@ SGLang 在 CUDA 上默认取 1，比 vLLM 更激进地放弃了大页。原因�
 
 ![命令行写的 page size 很可能被后端改掉，以启动日志为准](assets/07-memory-pool/fig-04.svg)
 
-## 2.7 池子有多大：max_total_num_tokens、max_running 和 req_to_token
+### 2.7 池子有多大：max_total_num_tokens、max_running 和 req_to_token
 
 calculate_pool_sizes 用 mem_fraction_static 留下的显存减去权重，剩下的除以每 token 的 KV 字节数，得到 max_total_num_tokens，再按 page_size 向下取整[（pool_configurator.py:637）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/model_executor/pool_configurator.py#L637)。结果小于等于 0 时 MemoryPoolConfig 在构造时抛 Not enough memory，提示调大 --mem-fraction-static[（:94）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/model_executor/pool_configurator.py#L94)。--max-total-tokens 只能往下压，官方说明它主要用于开发和调试[[4]](https://docs.sglang.io/docs/advanced_features/server_arguments)。
 
@@ -132,7 +132,7 @@ Qwen3-8B 在 H100 上：每 token 144 KB（36 层 × 8 个 KV 头 × 128 维 × 
 
 这 640 MiB 不在 KV 池里，从 mem_fraction_static 之外的预留中出。把 --max-running-requests 设成 16384，这张表就涨到 2.5 GiB，预留不够时 KV 池会被挤小，而 16384 条请求平均每条只分到 22 个 token，根本跑不满。Llama-3.1-8B 的 context_len 是 131072，同样 2048 行就要 1 GiB。
 
-## 2.8 槽位的连续性和 need_sort
+### 2.8 槽位的连续性和 need_sort
 
 分页之后，KV 在显存里本来就不要求连续，单机推理时这件事无所谓。PD 分离时不同：prefill 节点算完的 KV 要按槽位段搬到 decode 节点，连续的槽位能合并成一次 RDMA 写，散的槽位只能一段一段发。
 
@@ -140,7 +140,7 @@ SGLang 的 Mooncake 后端用 group_concurrent_contiguous 把源和目标两侧�
 
 模拟里一个一万槽位的池子保持 85% 左右的占用，请求不停进出。ps=1 不排序时，新请求的槽位中位数要分 33 段，p90 是 95 段；打开排序后中位数 2 段。ps=16 不排序是 13 段，排序后 2 段。分页本身已经减少了段数，排序再压一层。PD 分离的配置细节见官方文档{r("docs_pd")}和 {S(15)}。
 
-## 2.9 另一条路：vAttention 和 SGLang 的 KvVmmArena
+### 2.9 另一条路：vAttention 和 SGLang 的 KvVmmArena
 
 vAttention 认为 PagedAttention 的代价被低估了。要支持分页，每个 attention kernel 都得改成查表版本，框架里还要再写一个内存管理器，重复了操作系统已经做过的事。他们测得 vLLM 的分页 kernel 比 FasterTransformer 的连续版本慢 20% 到 26%，FA2 和 FlashInfer 的分页 prefill kernel 比连续版本最多慢 37% 和 42%，分页 kernel 多执行 7% 到 13% 的指令；vLLM 的分页 decode kernel 在块大小 64 和 128 时还会变慢[[6]](https://arxiv.org/abs/2405.04437)。
 
@@ -152,7 +152,7 @@ SGLang 里也有 CUDA VMM，用途完全不同。KvVmmArena 在每张卡上预�
 
 两条路线的取舍可以这样看。vAttention 省掉了 kernel 的改造和查表开销，代价是依赖驱动接口、物理粒度粗，而且每条请求一段连续虚拟地址，和前缀树那种多条请求共享同一批 KV 的模式很难兼容。SGLang 的核心卖点是前缀复用，选择 req_to_token 这种间接寻址是自然的结果。
 
-## 2.10 mini-sglang 和课程里的简化版
+### 2.10 mini-sglang 和课程里的简化版
 
 mini-sglang 把两级映射压到两个类里[[8]](https://github.com/sgl-project/mini-sglang)。[table.py](https://github.com/sgl-project/mini-sglang/blob/main/python/minisgl/scheduler/table.py) 的 TableManager 管行：空闲行是 list(range(max_running_reqs))，allocate 用 pop、free 用 append，和 SGLang 一样后进先出；它另外存了一份和页表同形状的 token_pool，放输入 token id。[cache.py](https://github.com/sgl-project/mini-sglang/blob/main/python/minisgl/scheduler/cache.py#L15) 的 CacheManager 管页，空闲表初始化为 arange(num_pages) × page_size，存的是每页首个槽位号，天然按页对齐。
 
@@ -160,7 +160,7 @@ allocate_paged 对每条请求算 div_ceil(cached_len, ps) 到 div_ceil(device_l
 
 课程第 7 章（[PagedKVCache 与显存管理](https://github.com/datawhalechina/zero-to-sglang/blob/main/course-material/ch/part2/第7章_PagedKVCache与显存管理.md)）讲的是 vLLM 式的块表和 PagedAttention 的读取路径：内存合并访问、共享内存暂存，以及在线 softmax 保证分块计算和整段计算数学上等价[[2]](https://github.com/datawhalechina/zero-to-sglang)。读主干时按这个顺序走：先用课程理解为什么分页不改变 attention 的结果，再用 mini-sglang 看最小的分页分配器，最后读 paged.py 里的三段式和 need_sort。
 
-## 2.11 vLLM 的做法
+### 2.11 vLLM 的做法
 
 vLLM 的 KV 按块管理，CUDA 上默认块大小 16 个 token。KVCacheManager 给每条请求维护一张 block table，BlockPool 管所有物理块，空闲块串在一个双向链表 FreeKVCacheBlockQueue 上，取块从队头拿，还块挂回队尾[[9]](https://github.com/vllm-project/vllm/blob/a23fd9903418de0e1d3757bb23e2f1697eb066f3/vllm/v1/core/kv_cache_manager.py)[[10]](https://github.com/vllm-project/vllm/blob/a23fd9903418de0e1d3757bb23e2f1697eb066f3/vllm/v1/core/block_pool.py)。这就是 PagedAttention 论文里的设计，块是分配、共享和驱逐的最小单位。
 
@@ -174,7 +174,7 @@ SGLang 多了一层 token 级映射：req_to_token 记下每条请求每个位�
 
 ![块表对 token 表：分页粒度决定碎片和访存](assets/07-memory-pool/fig-05.svg)
 
-# 第 3 章 源码走读：一个 token 的 KV 从分配到归还的 18 个落脚点
+## 第 3 章 源码走读：一个 token 的 KV 从分配到归还的 18 个落脚点
 
 按启动、分配、读取、释放的顺序排列。
 
@@ -199,11 +199,11 @@ SGLang 多了一层 token 级映射：req_to_token 记下每条请求每个位�
 | 17 | [paged.py:376 \_release_page_ids](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/allocator/paged.py#L376) | unique 成页号后插回表头；need_sort 时先暂存 |
 | 18 | [invariant_checker.py:79](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler_components/invariant_checker.py#L79) | 空闲 + 可驱逐 + 受保护 + 会话持有 + 未入树 = 总量，不等就报 memory leak |
 
-# 第 4 章 实验：CPU 上的槽位分配与按页归还
+## 第 4 章 实验：CPU 上的槽位分配与按页归还
 
 实验都在 CPU 上跑，只用标准库。池子推算用 SGL-02 的账本，模型规格和 GPU 显存来自 common/specs.py。
 
-## 4.1 两条请求走一遍：ps=1 和 ps=4
+### 4.1 两条请求走一遍：ps=1 和 ps=4
 
 ```bash
 cd zero-to-sglang/07-memory-pool
@@ -241,7 +241,7 @@ python3 sim_mempool.py
 
 ps=1 时 decode 的槽位在 A、B 之间交替，A 的行里 18、20、22 隔一个跳一个，连续性在第一步就没了。ps=4 时 A 从槽位 4 开始，因为页 0 是 padding；B 从 16 开始，因为 A 的页 3 只写了两格，剩下的 14、15 归 A 所有，B 只能从页 4 开始。decode 第 2 步 B 的 seq_len 变成 9，(9 − 1) % 4 == 0，取页 6；第 3 步 A 的 seq_len 变成 13，取页 7。A 结束后页 7 回到表头，C 新算的 3 个 token 马上又用上了它。
 
-## 4.2 page size 比系统提示词还大
+### 4.2 page size 比系统提示词还大
 
 ```bash
 python3 sim_mempool.py --scenario walk --page-size 16
@@ -262,7 +262,7 @@ python3 sim_mempool.py --scenario walk --page-size 16
 
 decode 三步一页都没取，这是大页的好处。代价在第 3、4 步：A 不满一页，什么都没留进树，C 的 8 个共享 token 全部重算。所以开大页之前，先把系统提示词调成 page size 的整数倍，或者至少比一页长很多。
 
-## 4.3 三种负载 × 五档 page size
+### 4.3 三种负载 × 五档 page size
 
 ```bash
 python3 sim_mempool.py --scenario pagesize
@@ -289,7 +289,7 @@ python3 sim_mempool.py --scenario pagesize
 
 树丢尾的平均值接近 (ps − 1) / 2，和负载无关，因为请求长度对 ps 取模近似均匀；它占请求长度的比例才和负载有关。短请求 ps 16 就丢 7.5%，RAG 在 ps 64 时只丢 0.65%。页表项一列说明大页对长请求的价值：RAG 每条请求从 4697 项降到 74 项。可驻留条数一列是最终的账：短请求在 ps 64 时从 6010 降到 3989，同一张卡少放三分之一的并发。
 
-## 4.4 池子推算和 req_to_token 开销
+### 4.4 池子推算和 req_to_token 开销
 
 ```bash
 python3 sim_mempool.py --scenario sizing
@@ -314,7 +314,7 @@ Qwen3-235B-A22B   h100-sxm    8      47           210,787       2,634        412
 
 Llama-3.1-8B 的 context_len 是 128k，2048 行的 req_to_token 就要 1 GiB。ps=64 时 token 数从 366669 取整到 366656，k_buffer 多出的一页从 1 个槽位变成 64 个。Qwen3-235B 的 max_running 是 2634，是因为 attn_dp 和 tokens // 2 的约束介入了。
 
-## 4.5 长时间进出之后的连续性
+### 4.5 长时间进出之后的连续性
 
 ```bash
 python3 sim_mempool.py --scenario churn
@@ -330,7 +330,7 @@ python3 sim_mempool.py --scenario churn
 
 段数就是 PD 分离时一条请求的 KV 要拆成几次传输。ps=1 不排序时每 100 个 token 要 13.9 段，几乎每 7 个 token 断一次。打开排序后不到 1 段，代价是两百多次合并排序。单机部署看不到这个差别，PD 分离时它直接变成传输次数。
 
-## 4.6 四类内存报错
+### 4.6 四类内存报错
 
 ```bash
 python3 sim_mempool.py --scenario errors
@@ -353,9 +353,9 @@ python3 sim_mempool.py --scenario errors
 
 > 💡 **实验记录**：六个场景各跑了一遍，又做了三个改动：walk 场景加 --page-size 8，看 C 能命中几个 token。pagesize 场景把 short 负载的系统提示词改成 64 token，看 ps 64 时命中从 0 变成多少。sizing 场景对 Qwen3-8B @ H100 试 --max-running-requests 8192，算 req_to_token 占多少 MiB。命令和期望输出见 [README.md](../07-memory-pool/README.md)，实现见 [sim_mempool.py](../07-memory-pool/sim_mempool.py)，文件头注释列了每个函数对应的源码行。
 
-# 第 5 章：调过的参数和踩过的坑
+## 第 5 章：调过的参数和踩过的坑
 
-## 5.1 动过的参数
+### 5.1 动过的参数
 
 | 参数 | 默认 | 管什么 | 什么时候动它 |
 |-|-|-|-|
@@ -367,7 +367,7 @@ python3 sim_mempool.py --scenario errors
 | --kv-cache-dtype | auto | 每 token 的 KV 字节数 | FP8 让池子 token 数翻倍，精度验证见 SGL-12 |
 | SGLANG_ENABLE_POST_CAPTURE_KV_SIZING | False | 抓完 CUDA Graph 再定 KV 池大小 | 实验性功能，MLA、非 CUDA 不生效 |
 
-## 5.2 踩过的坑
+### 5.2 踩过的坑
 
 > 💡 **踩过的坑**：我们以为调大 --page-size 一定更快。页大带来的收益是页表短、取页少、传输段少，代价是尾页浪费和前缀丢尾。短请求负载在 ps 64 时少驻留三分之一的请求，吞吐反而会掉。现在先用 4.3 节的方法拿自己的长度分布算一遍。
 
@@ -381,7 +381,7 @@ python3 sim_mempool.py --scenario errors
 
 > 💡 **踩过的坑**：我们忽略了 memory leak detected。不变式检查在空闲时核对「空闲 + 可驱逐 + 受保护 + 会话持有 + 未入树 = 总量」[（invariant_checker.py:79）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler_components/invariant_checker.py#L79)，自己改调度或缓存代码后最容易触发。现在开发时设 SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE=1 让它直接抛错，比线上慢慢漏完要好查得多。
 
-## 5.3 我们的看法
+### 5.3 我们的看法
 
 SGLang 在 CUDA 上默认 page_size=1，这个选择和它的定位一致：RadixAttention 要的是任意长度的前缀都能复用，细粒度换来的命中率在多轮对话、few-shot、Agent 这类负载上比页表开销重要得多。vLLM 默认 16，是因为它的前缀缓存出现得晚，内存管理先于前缀复用设计。两个默认值背后是两种负载假设。
 
@@ -389,7 +389,7 @@ SGLang 在 CUDA 上默认 page_size=1，这个选择和它的定位一致：Radi
 
 长期看，分页和连续虚拟地址两条路线会继续并存。vAttention 证明了 kernel 不改也能拿到分页的显存效率，但它和前缀共享天然冲突；SGLang 已经把 CUDA VMM 用在了池子定尺寸上，下一步会不会用到请求级的 KV 增长上，我们在盯着主干的 kv_vmm_backing.py。
 
-# 第 6 章：上线核对和下一步
+## 第 6 章：上线核对和下一步
 
 > 📌 **上线前逐条核对**
 > - 从启动日志确认实际 page_size，没有被后端悄悄改写
@@ -405,7 +405,7 @@ SGLang 在 CUDA 上默认 page_size=1，这个选择和它的定位一致：Radi
 
 下一步：[SGL-08｜原理｜RadixAttention：基数树的匹配、插入、加锁与驱逐](./08-radix-attention.md) 讲 RadixAttention。本篇多次碰到前缀树：结束的请求把整页交给它，新请求从它那里拿到命中的槽位，分配器不够时还要它驱逐。那棵树怎么匹配、怎么加锁防止正在用的页被驱逐、驱逐按什么顺序，是下一篇的内容。
 
-# 参考文献
+## 参考文献
 
 按正文首次引用顺序编号，资料截至 2026 年 10 月底。源码以 sgl-project/sglang 主干提交 8fabf5e（2026 年 10 月 28 日）和 v0.5.22 发行版为准。
 

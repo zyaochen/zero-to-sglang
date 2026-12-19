@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 580" width="1200" height="580">
+<svg font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 580" width="1200" height="580">
 <rect x="0" y="0" width="1200" height="580" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
 <text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">SGLang qwen4_exp 热路径：启动强配、异步 PLE 与多流 MTP</text>
 <text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">对照 SGLang 13e05b5 源码（model_overrides/qwen4_exp.py、models/qwen4_exp.py、models/qwen4_exp_mtp.py）</text>

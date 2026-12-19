@@ -12,7 +12,7 @@
 >
 > **代码**：[zero-to-sglang/10-attention-backend](../10-attention-backend)。chooser.py 按源码顺序重写后端选择的十一步，attn_cost.py 算注意力这一层的算术强度、split-K 占用和 KV 读取占比，paged_attn.py 复刻页表、LSE 合并、split-K 归并和 CUDA Graph 接口约定检查。只用标准库，几秒跑完，行号按主干 8fabf5e 核对。
 
-# 导读：结论先行
+## 导读：结论先行
 
 1. **后端由五道关卡依次决定**。模型 override 最先写（DeepSeek V3 在 B200 上直接填 trtllm_mla），确定性推理第二（不在白名单里就报错），然后才是按 GPU 和模型结构的自动选择，再往后是各后端对 page_size 和 KV 精度的约束，最后在构造时还有一道平台断言。后面的关卡只能改写或拒绝前面的结果。
 2. **投机参数的自动值比后端晚填**。不写 --speculative-eagle-topk 时，选后端那一刻 topk 是 None。H100 把它当成没开投机选 FA3，B200 则退到 FlashInfer；Llama 的自动 topk 是 4，于是 H100 上拿到的是「按 topk=1 选的 FA3」配「实际 topk=4」。
@@ -26,7 +26,7 @@
 
 **📎 与系列其他文档的分工**：KV 池、req_to_token 和 page 分配器，见 [SGL-07｜原理｜内存池与页表：req_to_token、token_to_kv 与 page size](./07-memory-pool.md)。前缀树的匹配和 page 对齐，见 [SGL-08｜原理｜RadixAttention：基数树的匹配、插入、加锁与驱逐](./08-radix-attention.md)。CUDA Graph 的捕获、补齐和 slot 0 约定，见 [SGL-09｜原理｜Overlap 调度与 CUDA Graph：把 CPU 开销藏到 GPU 后面](./09-overlap-cudagraph.md)。TP 和 DP Attention 下每张卡上的头数怎么算，留给 [SGL-11｜原理｜并行：TP、DP Attention、EP 怎么组合](./11-parallelism.md)。FP8 / FP4 KV 的量化细节，留给 [SGL-12｜原理｜量化：FP8、INT4 与 KV 量化怎么选](./12-quantization.md)。投机解码的 draft / verify 和树形注意力，留给 [SGL-13｜原理｜投机解码：EAGLE、MTP、NGRAM 怎么选、怎么调](./13-speculative.md)。HiCache 把 KV 卸到 CPU 后后端怎么读，留给 [SGL-14｜原理｜HiCache：显存、主机内存、远端存储三层 KV 缓存](./14-hicache.md)。nsys 和 torch profiler 的完整用法，留给 [SGL-18｜实战｜可观测与 profiling：从指标到 kernel](./18-observability.md)。
 
-# 第 1 章 问题：同一个模型换台机器，后端和速度都变了
+## 第 1 章 问题：同一个模型换台机器，后端和速度都变了
 
 线上常见的情形：
 
@@ -56,9 +56,9 @@
 | CUDA Graph 下后端的元数据怎么准备 | 2.11、4.10 |
 | prefill 和 decode 能不能用不同后端 | 2.12、4.11 |
 
-# 第 2 章 原理：后端选择链路与核心计算
+## 第 2 章 原理：后端选择链路与核心计算
 
-## 2.1 后端列表和支持矩阵
+### 2.1 后端列表和支持矩阵
 
 SGLang 文档的 Attention Backend 一页列了所有后端和一张支持矩阵，横轴是 page_size>1、FP8 KV、FP4 KV、投机 topk=1、topk>1、滑动窗口、多模态等特性[[1]](https://docs.sglang.io/docs/advanced_features/attention_backend)。按出身可以分成四类：
 
@@ -71,7 +71,7 @@ SGLang 文档的 Attention Backend 一页列了所有后端和一张支持矩阵
 
 ![注意力后端按出身分四类，模型是不是 MLA 先切掉一半](assets/10-attention-backend/fig-02.svg)
 
-## 2.2 选择流程：五道关卡
+### 2.2 选择流程：五道关卡
 
 后端在启动参数解析时就定了，不在运行时切换。参数解析是一条按顺序挂载的 pipeline[（pipeline.py:225）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/pipeline.py#L225)，和注意力相关的几步按先后是：
 
@@ -102,7 +102,7 @@ else:                       return "triton"
 
 Hopper 判定用的是 is_hopper_with_cuda_12_3[（common.py:287–330）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/utils/common.py#L287)，CUDA 版本不够就不算 Hopper，FA3 分支整个跳过。H100 上 MHA 默认 FA3 的直接原因写在源码注释里：flashinfer 0.6.1 在 Hopper 上的注意力 kernel 有性能回退，issue #17411 报告 H20 上 Qwen3-235B 升级后吞吐明显下降[[11]](https://github.com/sgl-project/sglang/issues/17411)。这说明默认值是工程决定，会随依赖版本变，升级 SGLang 或 flashinfer 后要重新看一眼日志里那一行。
 
-## 2.3 topk=None：投机参数比后端晚填
+### 2.3 topk=None：投机参数比后端晚填
 
 pipeline 的最后一步才是 handle_speculative_decoding，投机参数的自动值在这里由 \_auto_choose_speculative_params 填[（speculative_hook.py:1206）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/speculative_hook.py#L1206)：Llama、Grok 一类是 (steps=5, topk=4, draft=8)，DeepSeek 一类是 (3, 1, 4)。而选后端发生在第 3 步，那时候用户没写的 topk 还是 None。
 
@@ -113,7 +113,7 @@ is_no_spec_infer_or_topk_one 的定义是 topk 为 None，或 topk=1 且 page_si
 
 实践上，开投机解码时把 --speculative-num-steps、--speculative-eagle-topk、--speculative-num-draft-tokens 和 --attention-backend 四个都显式写，结果才可预期[[12]](https://docs.sglang.io/docs/advanced_features/speculative_decoding)。
 
-## 2.4 约束、改写和拒绝
+### 2.4 约束、改写和拒绝
 
 第 4 步的规则大多是 kernel 本身的硬限制，SGLang 选择改写参数而不报错，所以很容易在不知情的情况下吃到副作用：
 
@@ -132,7 +132,7 @@ is_no_spec_infer_or_topk_one 的定义是 topk 为 None，或 topk=1 且 page_si
 
 FA4 那一条有个细节：EAGLE topk>1 走两段式的页树级联，FA4 的 CUTLASS kernel 在 page>1 时会中止，所以 topk>1 时不强制 128，保持 page 1。这类注释在源码里很多，读约束时要连注释一起看。
 
-## 2.5 decode 注意力受限于显存带宽的根因
+### 2.5 decode 注意力受限于显存带宽的根因
 
 Roofline 模型把一个 kernel 的性能上限写成 峰值算力和「带宽 × 算术强度」两者中较小的那个，强度是 FLOP 除以访存字节，两条线的交点叫拐点[[13]](https://dl.acm.org/doi/10.1145/1498765.1498785)。H100 SXM 的 BF16 稠密峰值 989 TFLOPS，HBM3 带宽 3.35 TB/s[[14]](https://www.nvidia.com/en-us/data-center/h100/)，拐点约 295 FLOP/字节。[SGL-02｜上手｜推理账本：显存、KV 与 Roofline](./02-ledger.md) 用它算过线性层，这里算注意力。
 
@@ -154,7 +154,7 @@ MLA 是例外。吸收之后所有 Q 头共享一份 latent，K 用 kv_lora_rank
 
 FlashMLA 团队的解析给了同一个结论：计算访存比约 2·h_q·s_q，H800 降频到 865 TFLOPS 时，h_q·s_q ≥ 128 就转成算力瓶颈，他们因此重写了 kernel 的调度，让算力和带宽两条线交替吃满，H800 上做到 660 TFLOPS，访存瓶颈场景 3 TB/s[[15]](https://github.com/deepseek-ai/FlashMLA/blob/main/docs/20250422-new-kernel-deep-dive.md)。DeepSeek 自己的推理部署里 decode 不开 TP[[16]](https://arxiv.org/abs/2412.19437)，原因之一就在这里：TP=8 时每卡只剩 16 个头，强度掉到 30 左右，又回到带宽瓶颈，MLA 省下的算力白白浪费。
 
-## 2.6 FlashInfer 什么时候用 Tensor Core
+### 2.6 FlashInfer 什么时候用 Tensor Core
 
 decode 时 Q 只有一行，单个头的 QK^T 是向量乘矩阵，Tensor Core 用不上。FlashInfer 的做法是把同一个 KV 头下的 G 个 Q 头叠起来，当成 MMA 的 M 维。mma.m16n8k16 的 M 维是 16 行，G=4 时只填了 4 行，填充率 25%；G=16 才填满。SGLang 的规则在 should_use_tensor_core[（flashinfer_backend.py:2670）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/attention/flashinfer_backend.py#L2670)：
 
@@ -165,7 +165,7 @@ decode 时 Q 只有一行，单个头的 QK^T 是向量乘矩阵，Tensor Core �
 
 投机解码的 verify 一次算 draft 个 token，s_q > 1，在 FlashInfer 里走 prefill wrapper（:1025），本来就用 Tensor Core，不受这条规则管。组大小按每张卡上的头数算，TP 切过之后 Q 头和 KV 头同比例减少，G 不变；KV 头少于 TP 时 KV 头被复制，G 只会变小，这时候要留意它有没有跌破 4。
 
-## 2.7 split-K 与 bs=1 长上下文的 SM 占用
+### 2.7 split-K 与 bs=1 长上下文的 SM 占用
 
 朴素的 decode kernel 给每个（请求，KV 头）分一个 CTA，沿着 L 顺序扫完。Qwen3-8B 只有 8 个 KV 头，bs=1 时只有 8 个 CTA，H100 有 132 个 SM，一百多个 SM 闲着；一个 SM 拉不满整张卡的 HBM，带宽也只用到零头。Flash-Decoding 的做法是把 KV 沿长度切成 S 段，每段一个 CTA 独立算出部分输出和它的 log-sum-exp，第二个 kernel 按 LSE 归并[[17]](https://crfm.stanford.edu/2023/10/12/flashdecoding.html)。博客里说 bs=1 时原版 FlashAttention 用不到 1% 的 GPU，切开以后长序列 decode 快到 8 倍。
 
@@ -177,7 +177,7 @@ attn_cost.py 用「带宽 ≈ 峰值 × CTA 数与 SM 数之比，封顶 1」这
 
 FlashInfer 同样换成固定 tile（decode 2048、prefill 4096），并在 CUDA Graph 下关掉动态 split。浮点加法不满足结合律，分块方式一变结果就跟着变，这是推理侧的处理办法。
 
-## 2.8 同一份 req_to_token，两种看法
+### 2.8 同一份 req_to_token，两种看法
 
 [SGL-07｜原理｜内存池与页表：req_to_token、token_to_kv 与 page size](./07-memory-pool.md) 讲过，SGLang 的 KV 池是一个按 token 槽位编号的大数组，req_to_token[req, i] 记录第 req 条请求第 i 个 token 的 KV 存在哪个槽位。后端拿到的就是这张表加上本步的 req_pool_indices 和 seq_lens，各自转换成 kernel 要的格式。
 
@@ -189,7 +189,7 @@ FA3、FlashMLA、TRTLLM 要的是二维页表：每行一条请求，每格一�
 
 两种格式的代价不同。CSR 的长度等于本步的总 token 数，每步都在变，plan 时要知道总长度；页表是定长二维张量（max_bs × max_pages），CUDA Graph 下原地改就行。这是 FlashInfer 的元数据准备通常比 FA3 重的结构性原因。
 
-## 2.9 前缀和新 token 分两段算，再按 LSE 合并
+### 2.9 前缀和新 token 分两段算，再按 LSE 合并
 
 extend（带前缀命中的 prefill）时，前缀的 KV 已经在池里，新 token 的 K、V 刚算出来还在手上。FlashInfer 的 forward_extend 分两次算[（flashinfer_backend.py:1357）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/attention/flashinfer_backend.py#L1357)：新 token 之间用 ragged kernel，加因果 mask；新 token 对前缀用 paged kernel，不加 mask。两次各出一份 (o, lse)，最后 merge_state 合并（:1503）。合并公式：
 
@@ -202,7 +202,7 @@ softmax 的分母是所有位置 exp(score) 之和，可以分段求和再相加
 
 这一个公式在 SGLang 里用了三次：chunked prefill 的每一块看之前所有块（[SGL-06｜原理｜Chunked prefill：切块大小、mixed chunk 与 TTFT / ITL 的取舍](./06-chunked-prefill.md)），FlashInfer extend 的 ragged 段加 paged 段，Flash-Decoding 的每一段 KV。FA3 不需要拆，它的 kernel 一次同时吃页表里的前缀和新 K/V。
 
-## 2.10 page_size 的账：kernel 更快，命中更少
+### 2.10 page_size 的账：kernel 更快，命中更少
 
 TRTLLM、FA4、FlashMLA 强制 page>1，因为大页让 kernel 一次连续读一大块，TMA 和向量化访存都更好做。代价在前缀缓存上：page_size>1 时 radix cache 的匹配长度截到 page 的整数倍[（radix_cache.py:381）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/radix_cache.py#L381)，每条请求最多丢 page−1 个本可复用的 token；每条请求的最后一页平均还要空出 page/2 个槽位。
 
@@ -210,7 +210,7 @@ paged_attn.py 模拟 256 条请求共享 1000 token 的系统提示、各自再�
 
 多轮对话更明显，上一轮的回复也在缓存里，下一轮的前缀长度几乎从来不是整页：2047 个 token 的前缀在 page=128 时只能复用 1920 个。长 prompt 场景这点损失可以接受；短 prompt、高并发、前缀很碎的负载上，page=128 吃掉的命中率可能比 kernel 省下的时间还多，要实测两边一起算。
 
-## 2.11 后端和 CUDA Graph 的接口约定：out_graph 和 in_graph
+### 2.11 后端和 CUDA Graph 的接口约定：out_graph 和 in_graph
 
 [SGL-09｜原理｜Overlap 调度与 CUDA Graph：把 CPU 开销藏到 GPU 后面](./09-overlap-cudagraph.md) 讲过，CUDA Graph 把一步 decode 录成固定形状的图，replay 时只能改静态缓冲里的值。注意力后端每一步都要根据新的 seq_lens 重建索引，这件事在图里怎么做，由基类的一份接口约定规定[（base_attn_backend.py:99）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/attention/base_attn_backend.py#L99)：
 
@@ -226,7 +226,7 @@ FA3 走另一条路，页表和 cu_seqlens 的更新是一个能被捕获的 ker
 
 违约的后果在 eager 下看不出来。in_graph 里的 .item() 在捕获时会报错，或者把捕获那一刻的值烧进图里；形状依赖 bs 的 torch.empty 在 replay 时形状不会变。paged_attn.py 的 contract 场景用 AST 扫了一段违规代码，找出 5 处：.item()、int(tensor)、.cpu()、.tolist()、按 batch_size 开的 torch.empty。
 
-## 2.12 拆分后端：prefill 和 decode 用不同实现
+### 2.12 拆分后端：prefill 和 decode 用不同实现
 
 --prefill-attention-backend 和 --decode-attention-backend 可以分开写。两者不同时，SGLang 构造一个 HybridAttnBackend 把两个后端包起来[（attention_backend_setup.py:232）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/model_executor/model_runner_components/attention_backend_setup.py#L232)，每次 forward 按模式分派[（hybrid_attn_backend.py:64）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/attention/hybrid_attn_backend.py#L64)：decode 和 idle 走 decode 后端。
 
@@ -234,13 +234,13 @@ FA3 走另一条路，页表和 cu_seqlens 的更新是一个能被捕获的 ker
 
 典型用法是 prefill 用 FA3 / FA4 吃长上下文的算力，decode 用 FlashInfer 或 TRTLLM 吃带宽，或者 MLA 模型 decode 用 cutedsl_mla、prefill 用 trtllm_mla（这个组合 SGLang 会自动补）。代价是两个后端各有一份元数据缓冲和 workspace，显存和 plan 开销都是两份；verify 走哪边还会影响投机解码的接受路径，要和 SGL-13 一起看。
 
-## 2.13 什么时候换后端有意义
+### 2.13 什么时候换后端有意义
 
 注意力后端只管注意力这一层。prefill 时注意力 FLOPs 随上下文平方涨，线性层随 token 数线性涨，平衡点在哪个长度，决定了 prefill 后端什么时候开始影响 TTFT。attn_cost.py 的结果：Qwen3-8B 在 56k token 时两者相等，8K 时注意力只占 13%。Llama-3.1-70B 要到 10.8 万。MoE 模型激活参数少，Qwen3-235B-A22B 和 DeepSeek-V3 在 3 万左右就五五开。短 prompt 的 prefill 基本是 GEMM，换注意力后端看不出差别。
 
 decode 时看 KV 读取占一步的比例。Qwen3-8B 在 H100 上一步读权重 5.65 ms（按 80% 带宽），每 token KV 144 KiB：bs=1、4K 上下文时 KV 只占 4%。bs×ctx 到 130k token 时占 56%。KV 池快塞满（260k token）时占 72%。KV 占大头时，后端的带宽利用率、FP8 KV、page 布局才有优化空间；小 batch 短上下文时先看 [SGL-09｜原理｜Overlap 调度与 CUDA Graph：把 CPU 开销藏到 GPU 后面](./09-overlap-cudagraph.md) 讲的 CPU 开销。性能优化先定位瓶颈在哪一层，这里给的是注意力这一层的判断方法。
 
-## 2.14 vLLM 的做法
+### 2.14 vLLM 的做法
 
 vLLM 按硬件架构排后端优先级，取第一个支持当前模型和参数的后端[[19]](https://github.com/vllm-project/vllm/blob/a23fd9903418de0e1d3757bb23e2f1697eb066f3/vllm/v1/attention/backends/registry.py)。非 MLA 模型在 Blackwell 上优先 FlashInfer，在 Hopper 上优先 FlashAttention。MLA 模型在 SM100 上依次是 FLASHINFER_MLA、CUTLASS_MLA、FLASH_ATTN_MLA、FLASHMLA、TRITON_MLA；在 Hopper 上是 FLASH_ATTN_MLA、FLASHMLA、FLASHINFER_MLA、TRITON_MLA。手动指定用 --attention-backend[[20]](https://docs.vllm.ai/en/latest/design/attention_backends.html)。
 
@@ -254,7 +254,7 @@ SGLang 在 H100 上默认 fa3，DeepSeek 一类 MLA 模型在 SM100 上默认 tr
 
 ![优先级表对分阶段后端](assets/10-attention-backend/fig-05.svg)
 
-# 第 3 章 源码走读：从启动参数到一次注意力 forward 的 18 个落脚点
+## 第 3 章 源码走读：从启动参数到一次注意力 forward 的 18 个落脚点
 
 前 9 行是启动时的参数解析，后 9 行是运行时。路径相对 python/sglang/srt/。
 
@@ -281,11 +281,11 @@ SGLang 在 H100 上默认 fa3，DeepSeek 一类 MLA 模型在 SM100 上默认 tr
 
 模型这一侧只有一个入口：RadixAttention.forward 调 get_attn_backend().forward[（radix_attention.py:183）](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/radix_attention.py#L183)，基类 forward 按 forward_mode 分派到 forward_decode 或 forward_extend（base_attn_backend.py:321）。读一个新后端时，按 init_cuda_graph_state、out_graph、in_graph、forward_decode、forward_extend 的顺序看，五个函数读完就知道它怎么接进 SGLang。
 
-# 第 4 章 实验：在 CPU 上推后端、算账、拼索引
+## 第 4 章 实验：在 CPU 上推后端、算账、拼索引
 
 实验都在 CPU 上跑，只用标准库。chooser.py 的逻辑按源码逐行重写，结果应该和真实启动日志一致。attn_cost.py 的时间是粗估模型，用来看趋势和量级。paged_attn.py 的数学是精确的，和 GPU kernel 只差在精度和并行。
 
-## 4.1 常见 GPU × 模型的默认后端
+### 4.1 常见 GPU × 模型的默认后端
 
 ```bash
 cd zero-to-sglang/10-attention-backend
@@ -305,7 +305,7 @@ python3 chooser.py
 
 几个要看懂的格子。gpt-oss 在 A100 上是 triton，因为它带 attention sink[[21]](https://arxiv.org/abs/2508.10925)，FlashInfer 的默认分支会跳过带 sink 的模型。DeepSeek-V3 在 B200 上是 trtllm_mla 且 page 64：第 1 步模型 override 先填了后端，第 4 步 page 再被约束改写。RTX 5090 是 SM120，默认分支只认 SM100，落到 FlashInfer。H100 + CUDA 12.1 那一行整行退回非 Hopper 的结果。
 
-## 4.2 投机参数对默认后端的影响
+### 4.2 投机参数对默认后端的影响
 
 ```bash
 python3 chooser.py --scenario spec
@@ -329,7 +329,7 @@ python3 chooser.py --scenario spec
 
 「topk 未设」在两种卡上结局不同，原因见 2.3。H100 上 topk=1 但 page=16 也会离开 FA3：is_no_spec_infer_or_topk_one 要求 page 为 1，源码的 TODO 写着 FA3 在 topk=1、page>1 时接受率还要改进。显式指定 fa3 不受默认规则限制，topk=4 照样能跑。
 
-## 4.3 被改写和被拒绝的组合
+### 4.3 被改写和被拒绝的组合
 
 ```bash
 python3 chooser.py --scenario rules
@@ -371,7 +371,7 @@ python3 chooser.py --scenario matrix
 
 需求多的时候先用这个筛候选，再在候选里实测。MLA 模型想开 EAGLE topk>1，只有 fa3 和 triton 两个选择，B200 上就只剩 triton，这类组合在上线前就要知道。
 
-## 4.4 decode 注意力的算术强度
+### 4.4 decode 注意力的算术强度
 
 ```bash
 python3 attn_cost.py
@@ -396,7 +396,7 @@ python3 attn_cost.py
 
 FP8 KV 和投机解码（s_q=2）都让强度翻倍：FP8 KV 让字节减半，投机解码一次读 KV 算两个 token。对 GQA 模型这只是从 4 变 8，仍然远在拐点左边，所以 FP8 KV 带来的 decode 提速基本等于字节减少的比例。DeepSeek-V3 开 FP8 KV 或 MTP 后强度到 480，越过拐点，变成算力瓶颈，这就是 FlashMLA 要在两种瓶颈之间调度的原因。
 
-## 4.5 Tensor Core 开关
+### 4.5 Tensor Core 开关
 
 ```bash
 python3 attn_cost.py --scenario tc
@@ -415,7 +415,7 @@ python3 attn_cost.py --scenario tc
 
 「相对 CUDA core」假设 Tensor Core 峰值是 CUDA core 的 7 倍，乘以填充率得到有效算力，是量级假设。G=2 时有效算力低于 CUDA core，还要多做一次 Q 的重排；G=4 时开始稳赚。这和源码里的阈值 4 对得上。
 
-## 4.6 split-K 与 SM 占用
+### 4.6 split-K 与 SM 占用
 
 ```bash
 python3 attn_cost.py --scenario split
@@ -437,7 +437,7 @@ python3 attn_cost.py --scenario split
 
 bs×KV 头数小于 SM 数时，split 能拿到一个数量级；默认上限 8 在 bs=1 时只填了一半 SM，长上下文单流场景把 --triton-attention-num-kv-splits 调到 16 左右有收益。bs=32 以后 CTA 自己就够，再切只多出 reduce 的几微秒。这个模型没有算 L2 命中和 kernel 尾效应，真实倍数会小一些，趋势不变。
 
-## 4.7 CSR、页表和 LSE 合并
+### 4.7 CSR、页表和 LSE 合并
 
 ```bash
 python3 paged_attn.py
@@ -472,7 +472,7 @@ python3 paged_attn.py --scenario split
 
 page=4 那一组里，请求 0 的第二页只有一个 token（槽位 4），它所在的页是 1 号页，这一页剩下的三个槽位就是尾页浪费。split 场景里切多少段结果都一样，代价是 splits×(d+1) 个 fp32 中间结果；真实 kernel 的头维是 128，切 16 段时每个头要多写读 16×129 个 fp32。
 
-## 4.8 decode 一步里 KV 读取的占比
+### 4.8 decode 一步里 KV 读取的占比
 
 ```bash
 python3 attn_cost.py --scenario share
@@ -492,7 +492,7 @@ python3 attn_cost.py --scenario share
 
 同样 130k token，bs=32 × 4K 和 bs=1 × 128K 的 KV 读取时间一样，但 bs=1 只有 8 个 CTA，不切 KV 根本吃不到这个带宽，这就是 4.6 和 4.8 要一起看的原因。
 
-## 4.9 page_size 与前缀命中
+### 4.9 page_size 与前缀命中
 
 ```bash
 python3 paged_attn.py --scenario page
@@ -514,7 +514,7 @@ python3 paged_attn.py --scenario page
      128        128        512       1920
 ```
 
-## 4.10 out_graph / in_graph 接口约定检查
+### 4.10 out_graph / in_graph 接口约定检查
 
 ```bash
 python3 paged_attn.py --scenario contract
@@ -532,7 +532,7 @@ python3 paged_attn.py --scenario contract
 
 合规版本只用 torch.cumsum(..., out=buf)（buf 预先分配好） 和一个按捕获 bs 启动的索引 kernel，形状全部由 self.graph_bs 决定。int(tensor) 那一条最隐蔽，看起来只是类型转换，实际会触发一次 GPU 到 CPU 的同步。
 
-## 4.11 拆分后端的分派
+### 4.11 拆分后端的分派
 
 ```bash
 python3 paged_attn.py --scenario hybrid
@@ -553,7 +553,7 @@ python3 -m unittest test_attention -v
 
 > 💡 **实验记录**：各场景都跑了一遍，又做了三个改动：在 chooser.py 的 PLATFORMS 里加一台 CUDA 12.4 的 H20，确认它回到 fa3，再给 Qwen3-8B 加上 EAGLE topk=1、page=32，看后端变成什么。在 attn_cost.py 的 decode_attn_us 里把 bw_eff 从 0.8 改成 0.6，看 bs=1、128K 时最优 split 数会不会变。在 paged_attn.py 的 BAD_IN_GRAPH 里加一行 x = forward_batch.seq_lens[0] + 1，看检查器能不能抓到。它确实抓不到，我们回头想清楚了它为什么在 in_graph 里其实是合法的。命令和期望输出见 [README.md](../10-attention-backend/README.md)，边界用例见 [test_attention.py](../10-attention-backend/test_attention.py)。
 
-## 4.12 在真机上校准
+### 4.12 在真机上校准
 
 模拟给的是结构和量级。后端之间真实的快慢，只能在自己的卡、自己的负载上量：
 
@@ -586,9 +586,9 @@ nsys profile --cuda-graph-trace=node -o attn python3 -m sglang.launch_server ...
 
 --cuda-graph-trace=node 让图里每个 kernel 单独显示，不加的话一次 replay 只是一个大块。第 5 步的命中率在日志的 Prefill batch 行和 /metrics 的 cache_hit_rate 里都能看到，和 paged_attn.py --scenario page 的估算对比。
 
-# 第 5 章：调过的参数和踩过的坑
+## 第 5 章：调过的参数和踩过的坑
 
-## 5.1 动过的参数
+### 5.1 动过的参数
 
 | 参数 | 默认 | 管什么 | 什么时候动它 |
 |-|-|-|-|
@@ -606,7 +606,7 @@ nsys profile --cuda-graph-trace=node -o attn python3 -m sglang.launch_server ...
 
 参数的完整说明见 Server Arguments 一页[[23]](https://docs.sglang.io/docs/advanced_features/server_arguments)。调参的整体顺序见 Hyperparameter Tuning 一页[[24]](https://docs.sglang.io/docs/advanced_features/hyperparameter_tuning)，注意力后端通常排在 KV 池大小、chunk、并发之后：先让 batch 起来，再看注意力占多少，最后才轮到换后端。
 
-## 5.2 踩过的坑
+### 5.2 踩过的坑
 
 > 💡 **踩过的坑**：我们照搬别人的启动命令不看日志。同一份命令在不同 CUDA 版本、不同 SM 架构上选出的后端不同，性能结论没法直接搬。现在每次换环境，先 grep 一下 Attention backend not specified 那一行，或者干脆显式写后端。
 
@@ -622,7 +622,7 @@ nsys profile --cuda-graph-trace=node -o attn python3 -m sglang.launch_server ...
 
 > 💡 **踩过的坑**：拿 G=2 的模型和 G=8 的模型比 FlashInfer 的 decode 性能。G=2 默认走 CUDA core，G=8 走 Tensor Core，连 kernel 都换了。现在做对照时，用 SGLANG_FLASHINFER_USE_TENSOR_CORE 固定下来。
 
-## 5.3 我们的看法
+### 5.3 我们的看法
 
 SGLang 的注意力后端层做对了一件事：模型代码只认 RadixAttention，后端只认 req_to_token 和 ForwardBatch，中间用一份基类接口隔开。这让它能在一年多里接进十几个后端，FlashInfer、FA3、TRTLLM、FlashMLA 都是外部 kernel 库，SGLang 只写薄薄一层元数据转换。
 
@@ -632,7 +632,7 @@ PagedAttention 把块大小同时写进了 KV 管理和 kernel[[25]](https://arx
 
 往后看，后端之间的差距会继续向两头分化。decode 侧 GQA 模型是纯带宽问题，各家 kernel 已经很接近带宽上限，差异主要在元数据和 CPU 开销上；MLA、稀疏注意力（DSA）和更长的投机树把强度推过拐点，kernel 的调度设计重新变得重要，FlashMLA 的解析就是一个例子[[7]](https://github.com/deepseek-ai/FlashMLA)。prefill 侧，上下文到几万 token 后注意力 FLOPs 和线性层同量级，FA3、FA4 和 trtllm-gen 的 MFU 直接决定 TTFT。Hopper 和 Blackwell 的取舍要按负载算，注意力后端的选择是这笔账里的一项。
 
-# 第 6 章：上线核对和下一步
+## 第 6 章：上线核对和下一步
 
 > 📌 **上线前逐条核对**
 > - 在启动日志里确认了实际后端和 page_size，和 chooser.py 的推算一致
@@ -648,7 +648,7 @@ PagedAttention 把块大小同时写进了 KV 管理和 kernel[[25]](https://arx
 
 下一步：[SGL-11｜原理｜并行：TP、DP Attention、EP 怎么组合](./11-parallelism.md) 讲并行。这一篇反复提到「每张卡上的头数」：TP 把 Q 头和 KV 头切到多张卡，KV 头少于 TP 时要复制；DP Attention 让注意力按数据并行、MoE 按专家并行，MLA 模型正是靠它避开 2.5 里 TP 把强度打回带宽瓶颈的问题。下一篇讲 TP、DP Attention 和 EP 各自切什么、通信在哪里、什么时候用哪一种。
 
-# 参考文献
+## 参考文献
 
 按正文首次引用顺序编号，资料截至 2026 年 10 月底。源码以 sgl-project/sglang 主干提交 8fabf5e（2026 年 10 月 28 日）和 v0.5.22 发行版为准。
 
