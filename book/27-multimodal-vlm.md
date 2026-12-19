@@ -114,7 +114,7 @@ SGLang 在 `srt/mem_cache/radix_cache.py` 里的标准解法是 `get_child_key_f
 
 ### 3.2 `PrefillAdder` 的视觉编码预算与 `--chunked-prefill-size` 协同
 
-请求通过前缀匹配后进入等待队列，由 `srt/managers/schedule_policy.py` 中的 `PrefillAdder` 决定当前调度步装入哪些请求。在纯文本模式下，`PrefillAdder` 只需守住两条硬边界：剩余 KV 显存池容量 `rem_total_tokens` 和单步分块预算 `rem_chunk_tokens`（来自 `--chunked-prefill-size`）。多模态请求进来后，必须把第三条物理约束——**图像 ViT 原子编码预算**——叠加上去。
+请求通过前缀匹配后进入等待队列，由 `srt/managers/schedule_policies/` 排序策略与 `PrefillAdder` 决定当前调度步装入哪些请求。在纯文本模式下，`PrefillAdder` 只需守住两条硬边界：剩余 KV 显存池容量 `rem_total_tokens` 和单步分块预算 `rem_chunk_tokens`（来自 `--chunked-prefill-size`）。多模态请求进来后，必须把第三条物理约束——**图像 ViT 原子编码预算**——叠加上去。
 
 来看一条携带 6 张 1280×720 图像（共 7,176 个视觉 token）与 512 个文本 token 的请求抵达等待队列，而此时运行批次里正有 12 条文本请求在持续解码。如果调度器不做视觉限流，会出现两种极端失衡：
 
@@ -332,8 +332,8 @@ sglang serve \
 - [[1]](https://arxiv.org/abs/2312.07104) Zheng L, et al. SGLang: Efficient Execution of Structured Language Model Programs. NeurIPS (2024)
 - [[2]](https://github.com/sgl-project/sglang/blob/13e05b5/python/sglang/srt/managers/mm_utils.py) SGLang 源码（提交 `13e05b5`）— `python/sglang/srt/managers/mm_utils.py`
 - [[3]](https://github.com/sgl-project/sglang/blob/13e05b5/python/sglang/srt/mem_cache/radix_cache.py) SGLang 源码（提交 `13e05b5`）— `python/sglang/srt/mem_cache/radix_cache.py`
-- [[4]](https://github.com/sgl-project/sglang/blob/13e05b5/python/sglang/srt/managers/schedule_policy.py) SGLang 源码（提交 `13e05b5`）— `python/sglang/srt/managers/schedule_policy.py`
-- [[5]](https://docs.sglang.io/docs/supported_models/multimodal_language_models) SGLang 官方文档 — Multimodal Language Models
+- [[4]](https://github.com/sgl-project/sglang/tree/13e05b5/python/sglang/srt/managers/schedule_policies) SGLang 源码（提交 `13e05b5`）— `python/sglang/srt/managers/schedule_policies/`
+- [[5]](https://docs.sglang.io/docs/supported-models/multimodal_language_models) SGLang 官方文档 — Multimodal Language Models
 - [[6]](https://docs.vllm.ai/en/latest/design/prefix_caching.html) vLLM V1 设计文档 — Automatic Prefix Caching 与多模态编码器缓存
 
 ---
