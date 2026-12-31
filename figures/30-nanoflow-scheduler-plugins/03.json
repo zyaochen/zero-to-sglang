@@ -1,0 +1,13 @@
+{
+  "type": "bars",
+  "title": "NanoFlow 消融证明增益纯粹来自异构重叠，只切分不重叠反跌 13.2%",
+  "subtitle": "小分块会削弱 GEMM 效率，叠加网络与访存重叠后才把吞吐一路抬升到理论峰值的 68.5%",
+  "source": "来源：sim_nanoflow_scheduler.py NanoFlow 消融账本",
+  "unit": "× 基线",
+  "rows": [
+    {"label": "仅切分 Nano-Batch 不重叠（-13.2%）", "value": 0.87, "tone": "risk"},
+    {"label": "原始串行基线（不切分）", "value": 1.00, "tone": "base"},
+    {"label": "Nano-Batch + 仅网络通信重叠（+7.0%）", "value": 1.07, "tone": "main"},
+    {"label": "Nano-Batch + 网络与访存全重叠（+17.0%）", "value": 1.17, "tone": "good"}
+  ]
+}

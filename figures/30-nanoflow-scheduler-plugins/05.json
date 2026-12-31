@@ -1,0 +1,41 @@
+{
+  "type": "compare",
+  "title": "MoE 与超长上下文的四项并发与均衡原语各守一条瓶颈",
+  "subtitle": "从双批/单批重叠、DeepEP 双模切换到 EPLB 专家副本与 Context Parallel 零倾斜配对",
+  "source": "来源：SGL-30 MoE 与 CP 并行机制整理与模拟器实测",
+  "cards": [
+    {
+      "title": "SBO 单批内重叠",
+      "tag": "Dispatcher 4 钩子",
+      "tone": "main",
+      "points": [
+        "同批内用 Shared Expert / Down GEMM",
+        "穿插掩盖 Dispatch 与 Combine 通信",
+        "pre/post_dispatch 与 pre/post_combine",
+        "免去小批量拆双批的吞吐倒退"
+      ]
+    },
+    {
+      "title": "DeepEP + EPLB 均衡",
+      "tag": "双模通信 + 贪心副本",
+      "tone": "good",
+      "points": [
+        "Normal 跨机去重 · Low-Latency 静态缓冲",
+        "贪心挑 argmax(w_e / r_e) 补副本",
+        "8 专家加 4 副本均衡度 0.327→0.655",
+        "每 1000 步前向周期性重算放置"
+      ]
+    },
+    {
+      "title": "Context Parallel 双段法",
+      "tag": "Zigzag + 全局 LSE",
+      "tone": "contrast",
+      "points": [
+        "Prefill 2×CP Zigzag 首尾配对",
+        "32K 因果计算倾斜 1.87×→1.00×",
+        "Decode 各自算局部 (o_i, L_i)",
+        "全局 logsumexp 合并误差 2.8e-17"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,42 @@
+<svg font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 580" width="1200" height="580">
+<rect x="0" y="0" width="1200" height="580" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="27" fill="#1F2329" font-weight="bold" data-role="title">NanoFlow 把单批拆成异构 Nano-Batch 在片内同时压满算力、带宽与网络</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">串行执行下 Tensor Core 在解码注意力和集合通信期间空转约 60%，异构并发把三者重叠</text>
+<text x="180" y="143" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">全局混合批</text>
+<text x="600" y="143" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">片内异构并发</text>
+<text x="1020" y="143" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">两阶段求解与异步运行</text>
+<polyline points="294,337 387,337 387,211 476,211" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="476,205 486,211 476,217" fill="#8F959E"/>
+<polyline points="294,337 476,337" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="476,331 486,337 476,343" fill="#8F959E"/>
+<polyline points="294,337 387,337 387,463 476,463" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="476,457 486,463 476,469" fill="#8F959E"/>
+<polyline points="714,211 807,211 807,337 896,337" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="896,331 906,337 896,343" fill="#8F959E"/>
+<polyline points="714,337 896,337" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="896,331 906,337 896,343" fill="#8F959E"/>
+<polyline points="714,463 807,463 807,337 896,337" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="896,331 906,337 896,343" fill="#8F959E"/>
+<rect x="70" y="284" width="220" height="106" rx="8" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" data-role="node"/>
+<text x="180" y="321.4" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">Decode 优先固定</text>
+<text x="180" y="343.4" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">B_dense</text>
+<text x="180" y="363.2" font-size="12" fill="#646A73" text-anchor="middle">例：2048 拆为 768 + 1280</text>
+<rect x="490" y="158" width="220" height="106" rx="8" fill="#E1EAFF" stroke="#3370FF" stroke-width="2" data-role="node"/>
+<text x="600" y="196.9" font-size="14" fill="#245BDB" font-weight="bold" text-anchor="middle">计算密集 Nano-Op</text>
+<text x="600" y="216.7" font-size="12" fill="#646A73" text-anchor="middle">QKV / O / FFN GEMM · 占</text>
+<text x="600" y="235.7" font-size="12" fill="#646A73" text-anchor="middle">主 SM</text>
+<rect x="490" y="284" width="220" height="106" rx="8" fill="#F0FBEF" stroke="#8EE085" stroke-width="1.5" data-role="node"/>
+<text x="600" y="322.9" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">访存密集 Nano-Op</text>
+<text x="600" y="342.7" font-size="12" fill="#646A73" text-anchor="middle">Decode Attention · 0.4 配额吃</text>
+<text x="600" y="361.7" font-size="12" fill="#646A73" text-anchor="middle">80% 带宽</text>
+<rect x="490" y="410" width="220" height="106" rx="8" fill="#FFF5EB" stroke="#FFBA6B" stroke-width="1.5" data-role="node"/>
+<text x="600" y="448.9" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">网络密集 Nano-Op</text>
+<text x="600" y="468.7" font-size="12" fill="#646A73" text-anchor="middle">TP All-Reduce · 隐藏在</text>
+<text x="600" y="487.7" font-size="12" fill="#646A73" text-anchor="middle">GEMM 下</text>
+<rect x="910" y="284" width="220" height="106" rx="8" fill="#F0F4FF" stroke="#82A7FC" stroke-width="1.5" data-role="node"/>
+<text x="1020" y="311.9" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">两阶段 MILP + 异步</text>
+<text x="1020" y="333.9" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">卸载</text>
+<text x="1020" y="353.7" font-size="12" fill="#646A73" text-anchor="middle">步长 128 无气泡 · 连续 H2D 提速</text>
+<text x="1020" y="372.7" font-size="12" fill="#646A73" text-anchor="middle">7–10x</text>
+<text x="40" y="556" font-size="12" fill="#646A73" data-role="source">来源：NanoFlow 片内异构流水线架构整理</text>
+</svg>

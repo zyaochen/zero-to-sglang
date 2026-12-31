@@ -1,0 +1,30 @@
+<svg font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 430" width="1200" height="430">
+<rect x="0" y="0" width="1200" height="430" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">并发扫描需剔除被支配点并双口径报告 Goodput 与达标率</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">并发 48 时吞吐反跌且 P99 飙升至 56.8 ms，严格被并发 32 支配应从 Pareto 前沿移除</text>
+<text x="304.5" y="146.9" font-size="14" fill="#1F2329" text-anchor="end">并发 4（P99 18.2ms · 100%达标）</text>
+<rect x="318.5" y="128" width="841.5" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="318.5" y="128" width="123.7" height="28" rx="4" fill="#BBBFC4" data-role="bar"/>
+<text x="450.2" y="146.5" font-size="13" fill="#646A73">380tok/s</text>
+<text x="304.5" y="188.9" font-size="14" fill="#1F2329" text-anchor="end">并发 8（P99 21.5ms · 100%达标）</text>
+<rect x="318.5" y="170" width="841.5" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="318.5" y="170" width="234.4" height="28" rx="4" fill="#BBBFC4" data-role="bar"/>
+<text x="561" y="188.5" font-size="13" fill="#646A73">720tok/s</text>
+<text x="304.5" y="230.9" font-size="14" fill="#1F2329" text-anchor="end">并发 16（P99 28.4ms · 98%达标）</text>
+<rect x="318.5" y="212" width="841.5" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="318.5" y="212" width="426.5" height="28" rx="4" fill="#3370FF" data-role="bar"/>
+<text x="753.1" y="230.5" font-size="13" fill="#245BDB" font-weight="bold">1,310tok/s</text>
+<text x="304.5" y="272.9" font-size="14" fill="#1F2329" text-anchor="end">并发 32（P99 39.2ms · 95%达标 ★）</text>
+<rect x="318.5" y="254" width="841.5" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="318.5" y="254" width="709.8" height="28" rx="4" fill="#34C724" data-role="bar"/>
+<text x="1036.3" y="272.5" font-size="13" fill="#2EA121" font-weight="bold">2,180tok/s</text>
+<text x="304.5" y="314.9" font-size="14" fill="#1F2329" text-anchor="end">并发 48（P99 56.8ms · 被支配剔除）</text>
+<rect x="318.5" y="296" width="841.5" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="318.5" y="296" width="680.5" height="28" rx="4" fill="#F54A45" data-role="bar"/>
+<text x="1007" y="314.5" font-size="13" fill="#D83931" font-weight="bold">2,090tok/s</text>
+<text x="304.5" y="356.9" font-size="14" fill="#1F2329" text-anchor="end">并发 64（P99 74.5ms · 仅35%达标）</text>
+<rect x="318.5" y="338" width="841.5" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="318.5" y="338" width="729.4" height="28" rx="4" fill="#FF8800" data-role="bar"/>
+<text x="1055.9" y="356.5" font-size="13" fill="#D46B08" font-weight="bold">2,240tok/s</text>
+<text x="40" y="406" font-size="12" fill="#646A73" data-role="source">来源：sim_alignment_bench.py 并发扫描与 Pareto 前沿提取</text>
+</svg>

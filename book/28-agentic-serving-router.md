@@ -340,4 +340,4 @@ python3 -m sglang_router.launch_router \
 
 ---
 
-[在 Colab 里跑本章 CPU 练习](https://colab.research.google.com/github/zyaochen/zero-to-sglang/blob/main/colab/28-agentic-serving-router.ipynb) · [上一章](./27-multimodal-vlm.md) · [目录](./README.md)
+[在 Colab 里跑本章 CPU 练习](https://colab.research.google.com/github/zyaochen/zero-to-sglang/blob/main/colab/28-agentic-serving-router.ipynb) · [上一章](./27-multimodal-vlm.md) · [目录](./README.md) · [下一章](./29-determinism-alignment-benchmark.md)

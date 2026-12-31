@@ -1,0 +1,36 @@
+<svg font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420">
+<rect x="0" y="0" width="1200" height="420" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">PrefillAdder 先锁前缀再扣四重预算，批内去重可省四成以上算力</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">中间分块不预留输出显存、末块才锁 capped output；返回 OTHER 时该请求可能已提交</text>
+<rect x="40" y="154.4" width="238" height="162" rx="12" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" data-role="step"/>
+<text x="60" y="194.7" font-size="18" fill="#1F2329" font-weight="bold">1. 策略排序与去重</text>
+<text x="60" y="224.3" font-size="14" fill="#646A73">LPM / DFS / HRRN / FCFS</text>
+<text x="60" y="246.3" font-size="14" fill="#646A73">共享未命中前缀 ＞=32 token</text>
+<text x="60" y="268.3" font-size="14" fill="#646A73">deprioritize 省 44%–60%</text>
+<text x="60" y="290.3" font-size="14" fill="#646A73">算力</text>
+<rect x="334" y="154.4" width="238" height="162" rx="12" fill="#F0F4FF" stroke="#82A7FC" stroke-width="1.5" data-role="step"/>
+<text x="354" y="194.7" font-size="18" fill="#1F2329" font-weight="bold">2. 先锁前缀树节点</text>
+<text x="354" y="224.3" font-size="14" fill="#646A73">_lock_node 防并发驱逐</text>
+<text x="354" y="246.3" font-size="14" fill="#646A73">available = pool + evictable</text>
+<text x="354" y="268.3" font-size="14" fill="#646A73">等待队列 ＞128 自动退回</text>
+<text x="354" y="290.3" font-size="14" fill="#646A73">FCFS</text>
+<rect x="628" y="154.4" width="238" height="162" rx="12" fill="#E4FAE1" stroke="#34C724" stroke-width="2" data-role="step"/>
+<text x="648" y="194.7" font-size="18" fill="#1F2329" font-weight="bold">3. 四重预算扣减</text>
+<text x="648" y="224.3" font-size="14" fill="#646A73">rem_input / rem_chunk</text>
+<text x="648" y="246.3" font-size="14" fill="#646A73">cur_rem / rem_total</text>
+<text x="648" y="268.3" font-size="14" fill="#646A73">页对齐 +</text>
+<text x="648" y="290.3" font-size="14" fill="#646A73">CLIP_MAX_NEW=4096</text>
+<rect x="922" y="154.4" width="238" height="162" rx="12" fill="#FFF5EB" stroke="#FFBA6B" stroke-width="1.5" data-role="step"/>
+<text x="942" y="194.7" font-size="18" fill="#1F2329" font-weight="bold">4. 跨 DP 延迟同步</text>
+<text x="942" y="224.3" font-size="14" fill="#646A73">PrefillDelayer 聚合 6 维</text>
+<text x="942" y="246.3" font-size="14" fill="#646A73">状态</text>
+<text x="942" y="268.3" font-size="14" fill="#646A73">防单组偶发 prefill 打断</text>
+<text x="942" y="290.3" font-size="14" fill="#646A73">CUDA Graph 与 DeepEP LL</text>
+<polyline points="284,235.4 318,235.4" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="318,229.4 328,235.4 318,241.4" fill="#8F959E"/>
+<polyline points="578,235.4 612,235.4" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="612,229.4 622,235.4 612,241.4" fill="#8F959E"/>
+<polyline points="872,235.4 906,235.4" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="906,229.4 916,235.4 906,241.4" fill="#8F959E"/>
+<text x="40" y="396" font-size="12" fill="#646A73" data-role="source">来源：SGLang SchedulePolicy / PrefillAdder 与 sim_nanoflow_scheduler.py</text>
+</svg>

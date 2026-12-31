@@ -1,0 +1,35 @@
+<svg font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420">
+<rect x="0" y="0" width="1200" height="420" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">从服务端 PyTorch Profiler 到 nsys 与 ncu 的三阶 Trace 归因</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">先看端到端步骤注释与调度空洞，再抓系统时间线，最后才对单热点核函数做硬件剖析</text>
+<rect x="40" y="143.2" width="238" height="190" rx="12" fill="#F0F4FF" stroke="#82A7FC" stroke-width="1.5" data-role="step"/>
+<text x="60" y="183.5" font-size="18" fill="#1F2329" font-weight="bold">1. SGLang</text>
+<text x="60" y="211.5" font-size="18" fill="#1F2329" font-weight="bold">/start_profile</text>
+<text x="60" y="241.1" font-size="14" fill="#646A73">指定 start_step 与</text>
+<text x="60" y="263.1" font-size="14" fill="#646A73">num_steps</text>
+<text x="60" y="285.1" font-size="14" fill="#646A73">开启 detailed_annotations</text>
+<text x="60" y="307.1" font-size="14" fill="#646A73">区分 c_ / g_ 前缀与 sq / sk</text>
+<rect x="334" y="143.2" width="238" height="190" rx="12" fill="#E4FAE1" stroke="#34C724" stroke-width="2" data-role="step"/>
+<text x="354" y="183.5" font-size="18" fill="#1F2329" font-weight="bold">2. nsys 系统时间线</text>
+<text x="354" y="213.1" font-size="14" fill="#646A73">包裹整个 server 进程启动</text>
+<text x="354" y="235.1" font-size="14" fill="#646A73">--cuda-graph-trace=node</text>
+<text x="354" y="257.1" font-size="14" fill="#646A73">layerwise NVTX 看流重叠</text>
+<rect x="628" y="143.2" width="238" height="190" rx="12" fill="#FFF5EB" stroke="#FFBA6B" stroke-width="1.5" data-role="step"/>
+<text x="648" y="183.5" font-size="18" fill="#1F2329" font-weight="bold">3. 区间并集归因</text>
+<text x="648" y="213.1" font-size="14" fill="#646A73">严禁跨流直接累加 kernel</text>
+<text x="648" y="235.1" font-size="14" fill="#646A73">耗时</text>
+<text x="648" y="257.1" font-size="14" fill="#646A73">先合并重叠区间再算占比</text>
+<text x="648" y="279.1" font-size="14" fill="#646A73">确保 union ＜= span 守恒</text>
+<rect x="922" y="143.2" width="238" height="190" rx="12" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" data-role="step"/>
+<text x="942" y="183.5" font-size="18" fill="#1F2329" font-weight="bold">4. ncu 单核微架构</text>
+<text x="942" y="213.1" font-size="14" fill="#646A73">仅锁单一最热 kernel 剖析</text>
+<text x="942" y="235.1" font-size="14" fill="#646A73">核查 Roofline、占用与发射</text>
+<text x="942" y="257.1" font-size="14" fill="#646A73">改完回压测闭环复核 E2E</text>
+<polyline points="284,238.2 318,238.2" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="318,232.2 328,238.2 318,244.2" fill="#8F959E"/>
+<polyline points="578,238.2 612,238.2" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="612,232.2 622,238.2 612,244.2" fill="#8F959E"/>
+<polyline points="872,238.2 906,238.2" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="906,232.2 916,238.2 906,244.2" fill="#8F959E"/>
+<text x="40" y="396" font-size="12" fill="#646A73" data-role="source">来源：SGLang /start_profile 与 Nsight 工具链实践整理</text>
+</svg>

@@ -1,0 +1,29 @@
+{
+  "type": "flow",
+  "title": "PrefillAdder 先锁前缀再扣四重预算，批内去重可省四成以上算力",
+  "subtitle": "中间分块不预留输出显存、末块才锁 capped output；返回 OTHER 时该请求可能已提交",
+  "source": "来源：SGLang SchedulePolicy / PrefillAdder 与 sim_nanoflow_scheduler.py",
+  "steps": [
+    {
+      "title": "1. 策略排序与去重",
+      "lines": ["LPM / DFS / HRRN / FCFS", "共享未命中前缀 >=32 token", "deprioritize 省 44%–60% 算力"],
+      "tone": "base"
+    },
+    {
+      "title": "2. 先锁前缀树节点",
+      "lines": ["_lock_node 防并发驱逐", "available = pool + evictable", "等待队列 >128 自动退回 FCFS"],
+      "tone": "main"
+    },
+    {
+      "title": "3. 四重预算扣减",
+      "lines": ["rem_input / rem_chunk", "cur_rem / rem_total", "页对齐 + CLIP_MAX_NEW=4096"],
+      "tone": "good",
+      "emph": true
+    },
+    {
+      "title": "4. 跨 DP 延迟同步",
+      "lines": ["PrefillDelayer 聚合 6 维状态", "防单组偶发 prefill 打断", "CUDA Graph 与 DeepEP LL"],
+      "tone": "contrast"
+    }
+  ]
+}
