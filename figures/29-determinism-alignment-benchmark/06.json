@@ -1,0 +1,13 @@
+{
+  "type": "bars",
+  "title": "跨流直接累加会虚增到 140.7%，区间并集才反映真实 GPU 忙碌",
+  "subtitle": "120 μs 窗口内计算流与通信流并发重叠 50.84 μs；MoE 融合消除独立 fill 省 16.7% 核耗时",
+  "source": "来源：sim_alignment_bench.py 多流 Trace 区间并集归因实测",
+  "unit": "μs",
+  "rows": [
+    {"label": "观测墙钟跨度 Span（100.0%）", "value": 120.0, "tone": "base"},
+    {"label": "多流原始总和 Raw Sum（140.7% 误报）", "value": 168.8, "tone": "risk"},
+    {"label": "区间并集真实忙碌 Union（98.3%）", "value": 118.0, "tone": "good"},
+    {"label": "跨流真实并发重叠 Overlap", "value": 50.8, "tone": "main"}
+  ]
+}

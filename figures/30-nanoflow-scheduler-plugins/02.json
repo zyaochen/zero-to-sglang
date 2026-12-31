@@ -1,0 +1,62 @@
+{
+  "type": "graph",
+  "title": "NanoFlow 把单批拆成异构 Nano-Batch 在片内同时压满算力、带宽与网络",
+  "subtitle": "串行执行下 Tensor Core 在解码注意力和集合通信期间空转约 60%，异构并发把三者重叠",
+  "source": "来源：NanoFlow 片内异构流水线架构整理",
+  "stages": [
+    {
+      "name": "全局混合批",
+      "nodes": [
+        {
+          "id": "batch",
+          "title": "Decode 优先固定 B_dense",
+          "sub": "例：2048 拆为 768 + 1280",
+          "tone": "base"
+        }
+      ]
+    },
+    {
+      "name": "片内异构并发",
+      "nodes": [
+        {
+          "id": "gemm",
+          "title": "计算密集 Nano-Op",
+          "sub": "QKV / O / FFN GEMM · 占主 SM",
+          "tone": "main",
+          "emph": true
+        },
+        {
+          "id": "attn",
+          "title": "访存密集 Nano-Op",
+          "sub": "Decode Attention · 0.4 配额吃 80% 带宽",
+          "tone": "good"
+        },
+        {
+          "id": "comm",
+          "title": "网络密集 Nano-Op",
+          "sub": "TP All-Reduce · 隐藏在 GEMM 下",
+          "tone": "contrast"
+        }
+      ]
+    },
+    {
+      "name": "两阶段求解与异步运行",
+      "nodes": [
+        {
+          "id": "milp",
+          "title": "两阶段 MILP + 异步卸载",
+          "sub": "步长 128 无气泡 · 连续 H2D 提速 7–10x",
+          "tone": "main"
+        }
+      ]
+    }
+  ],
+  "edges": [
+    {"from": "batch", "to": "gemm"},
+    {"from": "batch", "to": "attn"},
+    {"from": "batch", "to": "comm"},
+    {"from": "gemm", "to": "milp"},
+    {"from": "attn", "to": "milp"},
+    {"from": "comm", "to": "milp"}
+  ]
+}

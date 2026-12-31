@@ -1,0 +1,35 @@
+<svg font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420">
+<rect x="0" y="0" width="1200" height="420" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">先锁六项计算不变量再用 Teacher Forcing 二分定位首发漂移层</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">自由生成首步分叉就会污染全部后续输入；32 层模型二分查找仅需 5 次探针</text>
+<rect x="40" y="145.6" width="238" height="184" rx="12" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" data-role="step"/>
+<text x="60" y="185.9" font-size="18" fill="#1F2329" font-weight="bold">1. 锁六项不变量</text>
+<text x="60" y="215.5" font-size="14" fill="#646A73">权重修订/打包 · 架构配置</text>
+<text x="60" y="237.5" font-size="14" fill="#646A73">同一 input_ids · 位置/掩码</text>
+<text x="60" y="259.5" font-size="14" fill="#646A73">四类 dtype · 运行时环境</text>
+<rect x="334" y="145.6" width="238" height="184" rx="12" fill="#E1EAFF" stroke="#3370FF" stroke-width="2" data-role="step"/>
+<text x="354" y="185.9" font-size="18" fill="#1F2329" font-weight="bold">2. Teacher</text>
+<text x="354" y="213.9" font-size="18" fill="#1F2329" font-weight="bold">Forcing</text>
+<text x="354" y="243.5" font-size="14" fill="#646A73">喂入完全相同 token 序列</text>
+<text x="354" y="265.5" font-size="14" fill="#646A73">关闭自由生成避免滚雪球</text>
+<text x="354" y="287.5" font-size="14" fill="#646A73">只对有效位置算 next-token</text>
+<rect x="628" y="145.6" width="238" height="184" rx="12" fill="#F0FBEF" stroke="#8EE085" stroke-width="1.5" data-role="step"/>
+<text x="648" y="185.9" font-size="18" fill="#1F2329" font-weight="bold">3. 二分层定位</text>
+<text x="648" y="215.5" font-size="14" fill="#646A73">32 层最多 5 步锁定首错层</text>
+<text x="648" y="237.5" font-size="14" fill="#646A73">Embedding→RoPE→Attn</text>
+<text x="648" y="259.5" font-size="14" fill="#646A73">Norm→MLP→LM Head</text>
+<rect x="922" y="145.6" width="238" height="184" rx="12" fill="#FFF5EB" stroke="#FFBA6B" stroke-width="1.5" data-role="step"/>
+<text x="942" y="185.9" font-size="18" fill="#1F2329" font-weight="bold">4. 联合指标判级</text>
+<text x="942" y="215.5" font-size="14" fill="#646A73">相对 L2 / 最大误差 /</text>
+<text x="942" y="237.5" font-size="14" fill="#646A73">allclose</text>
+<text x="942" y="259.5" font-size="14" fill="#646A73">余弦相似度 +</text>
+<text x="942" y="281.5" font-size="14" fill="#646A73">Next-Token KL</text>
+<text x="942" y="303.5" font-size="14" fill="#646A73">Top-1 一致率 + 窄余量核查</text>
+<polyline points="284,237.6 318,237.6" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="318,231.6 328,237.6 318,243.6" fill="#8F959E"/>
+<polyline points="578,237.6 612,237.6" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="612,231.6 622,237.6 612,243.6" fill="#8F959E"/>
+<polyline points="872,237.6 906,237.6" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="906,231.6 916,237.6 906,243.6" fill="#8F959E"/>
+<text x="40" y="396" font-size="12" fill="#646A73" data-role="source">来源：SGL-29 逐层精度对齐流程与 sim_alignment_bench.py 验证</text>
+</svg>

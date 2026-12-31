@@ -60,6 +60,8 @@
 | `26-qwen4-35b-a3b-deploy/` | SGL-26 Qwen4-35B-A3B 部署 | plan.py 拆 GPU 主干与 PLE n-gram 表、按 BF16 主 KV + FP8 Indexer（page_size=64）+ BF16 GDN 状态算双池配比，生成 H200 / PRO 6000 / DGX Spark / RTX 5090 启动命令（含 NEXTN 与 DFlash2）；smoke.py、bench.sh |
 | `27-multimodal-vlm/` | SGL-27 多模态 VLM 推理 | sim_vlm_radix.py 复现内容哈希 `pad_value` 与按页索引 Radix 树、ViT 瞬时激活与混合 GDN 双账本、混合分块 `PrefillAdder` 视觉预算仿真及三类视觉业务对比；17 个单测 |
 | `28-agentic-serving-router/` | SGL-28 Agentic Serving 与前缀感知路由 | sim_sgl_router.py 复现 `sgl-router` 近似 Radix 树与双阈值动态切道、8 节点（GPU + HiCache）Agent 集群策略对比、分支零拷贝共享与工具停顿盈亏平衡；16 个单测 |
+| `29-determinism-alignment-benchmark/` | SGL-29 推理确定性、精度对齐与容量压测 | sim_alignment_bench.py 验证浮点非结合与窄余量翻盘、Teacher Forcing 32 层二分定位、量化两段误差拆解、Pareto 前沿与双口径 Goodput、多流 Trace 区间并集归因；10 个单测 |
+| `30-nanoflow-scheduler-plugins/` | SGL-30 NanoFlow、调度预算与插件扩展 | sim_nanoflow_scheduler.py 复现 `PrefillAdder` 四重预算与批内前缀去重、NanoFlow 三元代价模型与消融、TBO Decode 拐点、EPLB 贪心均衡、CP Zigzag 与 LSE 合并、TVM FFI 与延迟插件发现；9 个单测 |
 
 目录会随章节发布逐个填满，还没发布的章节目录里只有一份 README 写明计划。
 

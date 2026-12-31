@@ -1,0 +1,30 @@
+<svg font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 536" width="1200" height="536">
+<rect x="0" y="0" width="1200" height="536" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">推理非确定性来自采样、浮点归约与系统隐变量三层叠加</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">把 temperature 置 0 只消掉顶层采样波动，批量变化与环境配置仍能翻转 Top-1</text>
+<rect x="40" y="128" width="1120" height="124" rx="12" fill="#FFF5EB" stroke="#FFBA6B" stroke-width="1.5" data-role="layer"/>
+<text x="60" y="196.3" font-size="18" fill="#D46B08" font-weight="bold">第 1 层 采样层</text>
+<rect x="273.5" y="144" width="429.3" height="40" rx="8" fill="#FFFFFF" stroke="#FFBA6B" stroke-width="1" data-role="layer-chip"/>
+<text x="488.1" y="169" font-size="14" fill="#1F2329" text-anchor="middle">temperature=0 贪心 vs 极小值伪贪心</text>
+<rect x="714.7" y="144" width="429.3" height="40" rx="8" fill="#FFFFFF" stroke="#FFBA6B" stroke-width="1" data-role="layer-chip"/>
+<text x="929.4" y="169" font-size="14" fill="#1F2329" text-anchor="middle">Top-k / Top-p 分布截断与并列决胜</text>
+<rect x="273.5" y="196" width="870.5" height="40" rx="8" fill="#FFFFFF" stroke="#FFBA6B" stroke-width="1" data-role="layer-chip"/>
+<text x="708.7" y="221" font-size="14" fill="#1F2329" text-anchor="middle">进程级全局 PRNG vs 按请求独立 Seed</text>
+<rect x="40" y="264" width="1120" height="124" rx="12" fill="#F0F4FF" stroke="#82A7FC" stroke-width="1.5" data-role="layer"/>
+<text x="60" y="332.3" font-size="18" fill="#245BDB" font-weight="bold">第 2 层 浮点与核层</text>
+<rect x="273.5" y="280" width="429.3" height="40" rx="8" fill="#FFFFFF" stroke="#82A7FC" stroke-width="1" data-role="layer-chip"/>
+<text x="488.1" y="305" font-size="14" fill="#1F2329" text-anchor="middle">IEEE-754 非结合性 (a+b)+c != a+(b+c)</text>
+<rect x="714.7" y="280" width="429.3" height="40" rx="8" fill="#FFFFFF" stroke="#82A7FC" stroke-width="1" data-role="layer-chip"/>
+<text x="929.4" y="305" font-size="14" fill="#1F2329" text-anchor="middle">FMA 单次舍入与动态批大小归约序</text>
+<rect x="273.5" y="332" width="870.5" height="40" rx="8" fill="#FFFFFF" stroke="#82A7FC" stroke-width="1" data-role="layer-chip"/>
+<text x="708.7" y="357" font-size="14" fill="#1F2329" text-anchor="middle">窄余量 Top-1/Top-2 翻盘经自回归放大</text>
+<rect x="40" y="400" width="1120" height="72" rx="12" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" data-role="layer"/>
+<text x="60" y="442.3" font-size="18" fill="#646A73" font-weight="bold">第 3 层 系统隐变量</text>
+<rect x="273.5" y="416" width="283.4" height="40" rx="8" fill="#FFFFFF" stroke="#C9CDD4" stroke-width="1" data-role="layer-chip"/>
+<text x="415.2" y="441" font-size="14" fill="#1F2329" text-anchor="middle">路由降级与不同引擎或量化精度路径</text>
+<rect x="568.9" y="416" width="309.3" height="40" rx="8" fill="#FFFFFF" stroke="#C9CDD4" stroke-width="1" data-role="layer-chip"/>
+<text x="723.6" y="441" font-size="14" fill="#1F2329" text-anchor="middle">上下文模板、工具 Schema 与 RAG 排序</text>
+<rect x="890.2" y="416" width="253.7" height="40" rx="8" fill="#FFFFFF" stroke="#C9CDD4" stroke-width="1" data-role="layer-chip"/>
+<text x="1017.1" y="441" font-size="14" fill="#1F2329" text-anchor="middle">后端流式切词与后处理规则差异</text>
+<text x="40" y="512" font-size="12" fill="#646A73" data-role="source">来源：SGL-29 确定性排查模型整理</text>
+</svg>

@@ -1,0 +1,35 @@
+{
+  "type": "layers",
+  "title": "推理非确定性来自采样、浮点归约与系统隐变量三层叠加",
+  "subtitle": "把 temperature 置 0 只消掉顶层采样波动，批量变化与环境配置仍能翻转 Top-1",
+  "source": "来源：SGL-29 确定性排查模型整理",
+  "layers": [
+    {
+      "name": "第 1 层 采样层",
+      "tone": "contrast",
+      "items": [
+        "temperature=0 贪心 vs 极小值伪贪心",
+        "Top-k / Top-p 分布截断与并列决胜",
+        "进程级全局 PRNG vs 按请求独立 Seed"
+      ]
+    },
+    {
+      "name": "第 2 层 浮点与核层",
+      "tone": "main",
+      "items": [
+        "IEEE-754 非结合性 (a+b)+c != a+(b+c)",
+        "FMA 单次舍入与动态批大小归约序",
+        "窄余量 Top-1/Top-2 翻盘经自回归放大"
+      ]
+    },
+    {
+      "name": "第 3 层 系统隐变量",
+      "tone": "base",
+      "items": [
+        "路由降级与不同引擎或量化精度路径",
+        "上下文模板、工具 Schema 与 RAG 排序",
+        "后端流式切词与后处理规则差异"
+      ]
+    }
+  ]
+}

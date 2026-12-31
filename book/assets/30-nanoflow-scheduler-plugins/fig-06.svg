@@ -1,0 +1,30 @@
+<svg font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 588" width="1200" height="588">
+<rect x="0" y="0" width="1200" height="588" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">TVM FFI 符号绑定与 entry_points 延迟发现打通零侵入插件生态</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">算子层统一 ABI、流透传与符号形状断言；框架层凭安装元数据按需加载避免提前初始化 GPU</text>
+<rect x="40" y="128" width="1120" height="124" rx="12" fill="#F0F4FF" stroke="#82A7FC" stroke-width="1.5" data-role="layer"/>
+<text x="60" y="196.3" font-size="18" fill="#245BDB" font-weight="bold">第 1 层 算子 ABI（TVM FFI）</text>
+<rect x="280" y="144" width="361.3" height="40" rx="8" fill="#FFFFFF" stroke="#82A7FC" stroke-width="1" data-role="layer-chip"/>
+<text x="460.7" y="169" font-size="14" fill="#1F2329" text-anchor="middle">AOT load 预编动态库 vs JIT load_inline</text>
+<rect x="653.3" y="144" width="490.7" height="40" rx="8" fill="#FFFFFF" stroke="#82A7FC" stroke-width="1" data-role="layer-chip"/>
+<text x="898.7" y="169" font-size="14" fill="#1F2329" text-anchor="middle">TVMFFIEnvGetStream 透传 PyTorch 流兼容 CUDA Graph</text>
+<rect x="280" y="196" width="864" height="40" rx="8" fill="#FFFFFF" stroke="#82A7FC" stroke-width="1" data-role="layer-chip"/>
+<text x="712" y="221" font-size="14" fill="#1F2329" text-anchor="middle">TensorMatcher 入口校验符号维度、dtype 与同设备</text>
+<rect x="40" y="264" width="1120" height="124" rx="12" fill="#F0FBEF" stroke="#8EE085" stroke-width="1.5" data-role="layer"/>
+<text x="60" y="332.3" font-size="18" fill="#2EA121" font-weight="bold">第 2 层 元数据发现</text>
+<rect x="280" y="280" width="379.2" height="40" rx="8" fill="#FFFFFF" stroke="#8EE085" stroke-width="1" data-role="layer-chip"/>
+<text x="469.6" y="305" font-size="14" fill="#1F2329" text-anchor="middle">pyproject.toml [project.entry-points] 声明</text>
+<rect x="671.2" y="280" width="472.8" height="40" rx="8" fill="#FFFFFF" stroke="#8EE085" stroke-width="1" data-role="layer-chip"/>
+<text x="907.6" y="305" font-size="14" fill="#1F2329" text-anchor="middle">必须 pip install -e . 生成 dist-info（PYTHONPATH 无效）</text>
+<rect x="280" y="332" width="864" height="40" rx="8" fill="#FFFFFF" stroke="#8EE085" stroke-width="1" data-role="layer-chip"/>
+<text x="712" y="357" font-size="14" fill="#1F2329" text-anchor="middle">三组：platforms · plugins · serve_backends</text>
+<rect x="40" y="400" width="1120" height="124" rx="12" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" data-role="layer"/>
+<text x="60" y="468.3" font-size="18" fill="#646A73" font-weight="bold">第 3 层 延迟门控激活</text>
+<rect x="280" y="416" width="477.8" height="40" rx="8" fill="#FFFFFF" stroke="#C9CDD4" stroke-width="1" data-role="layer-chip"/>
+<text x="518.9" y="441" font-size="14" fill="#1F2329" text-anchor="middle">SGLANG_PLATFORM / SGLANG_PLUGINS 环境变量白名单</text>
+<rect x="769.8" y="416" width="374.2" height="40" rx="8" fill="#FFFFFF" stroke="#C9CDD4" stroke-width="1" data-role="layer-chip"/>
+<text x="956.9" y="441" font-size="14" fill="#1F2329" text-anchor="middle">先 importlib.util.find_spec 检测依赖再导入</text>
+<rect x="280" y="468" width="864" height="40" rx="8" fill="#FFFFFF" stroke="#C9CDD4" stroke-width="1" data-role="layer-chip"/>
+<text x="712" y="493" font-size="14" fill="#1F2329" text-anchor="middle">未命中插件零 import、绝不触发无关 GPU 初始化</text>
+<text x="40" y="564" font-size="12" fill="#646A73" data-role="source">来源：TVM FFI 与 SGLang entry_points 插件架构整理</text>
+</svg>

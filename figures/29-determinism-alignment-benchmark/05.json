@@ -1,0 +1,29 @@
+{
+  "type": "flow",
+  "title": "从服务端 PyTorch Profiler 到 nsys 与 ncu 的三阶 Trace 归因",
+  "subtitle": "先看端到端步骤注释与调度空洞，再抓系统时间线，最后才对单热点核函数做硬件剖析",
+  "source": "来源：SGLang /start_profile 与 Nsight 工具链实践整理",
+  "steps": [
+    {
+      "title": "1. SGLang /start_profile",
+      "lines": ["指定 start_step 与 num_steps", "开启 detailed_annotations", "区分 c_ / g_ 前缀与 sq / sk"],
+      "tone": "main"
+    },
+    {
+      "title": "2. nsys 系统时间线",
+      "lines": ["包裹整个 server 进程启动", "--cuda-graph-trace=node", "layerwise NVTX 看流重叠"],
+      "tone": "good",
+      "emph": true
+    },
+    {
+      "title": "3. 区间并集归因",
+      "lines": ["严禁跨流直接累加 kernel 耗时", "先合并重叠区间再算占比", "确保 union <= span 守恒"],
+      "tone": "contrast"
+    },
+    {
+      "title": "4. ncu 单核微架构",
+      "lines": ["仅锁单一最热 kernel 剖析", "核查 Roofline、占用与发射", "改完回压测闭环复核 E2E"],
+      "tone": "base"
+    }
+  ]
+}

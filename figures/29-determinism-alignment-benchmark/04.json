@@ -1,0 +1,15 @@
+{
+  "type": "bars",
+  "title": "并发扫描需剔除被支配点并双口径报告 Goodput 与达标率",
+  "subtitle": "并发 48 时吞吐反跌且 P99 飙升至 56.8 ms，严格被并发 32 支配应从 Pareto 前沿移除",
+  "source": "来源：sim_alignment_bench.py 并发扫描与 Pareto 前沿提取",
+  "unit": "tok/s",
+  "rows": [
+    {"label": "并发 4（P99 18.2ms · 100%达标）", "value": 380, "tone": "base"},
+    {"label": "并发 8（P99 21.5ms · 100%达标）", "value": 720, "tone": "base"},
+    {"label": "并发 16（P99 28.4ms · 98%达标）", "value": 1310, "tone": "main"},
+    {"label": "并发 32（P99 39.2ms · 95%达标 ★）", "value": 2180, "tone": "good"},
+    {"label": "并发 48（P99 56.8ms · 被支配剔除）", "value": 2090, "tone": "risk"},
+    {"label": "并发 64（P99 74.5ms · 仅35%达标）", "value": 2240, "tone": "contrast"}
+  ]
+}

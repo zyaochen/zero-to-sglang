@@ -1,0 +1,35 @@
+{
+  "type": "layers",
+  "title": "TVM FFI 符号绑定与 entry_points 延迟发现打通零侵入插件生态",
+  "subtitle": "算子层统一 ABI、流透传与符号形状断言；框架层凭安装元数据按需加载避免提前初始化 GPU",
+  "source": "来源：TVM FFI 与 SGLang entry_points 插件架构整理",
+  "layers": [
+    {
+      "name": "第 1 层 算子 ABI（TVM FFI）",
+      "tone": "main",
+      "items": [
+        "AOT load 预编动态库 vs JIT load_inline",
+        "TVMFFIEnvGetStream 透传 PyTorch 流兼容 CUDA Graph",
+        "TensorMatcher 入口校验符号维度、dtype 与同设备"
+      ]
+    },
+    {
+      "name": "第 2 层 元数据发现",
+      "tone": "good",
+      "items": [
+        "pyproject.toml [project.entry-points] 声明",
+        "必须 pip install -e . 生成 dist-info（PYTHONPATH 无效）",
+        "三组：platforms · plugins · serve_backends"
+      ]
+    },
+    {
+      "name": "第 3 层 延迟门控激活",
+      "tone": "base",
+      "items": [
+        "SGLANG_PLATFORM / SGLANG_PLUGINS 环境变量白名单",
+        "先 importlib.util.find_spec 检测依赖再导入",
+        "未命中插件零 import、绝不触发无关 GPU 初始化"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "type": "flow",
+  "title": "先锁六项计算不变量再用 Teacher Forcing 二分定位首发漂移层",
+  "subtitle": "自由生成首步分叉就会污染全部后续输入；32 层模型二分查找仅需 5 次探针",
+  "source": "来源：SGL-29 逐层精度对齐流程与 sim_alignment_bench.py 验证",
+  "steps": [
+    {
+      "title": "1. 锁六项不变量",
+      "lines": ["权重修订/打包 · 架构配置", "同一 input_ids · 位置/掩码", "四类 dtype · 运行时环境"],
+      "tone": "base"
+    },
+    {
+      "title": "2. Teacher Forcing",
+      "lines": ["喂入完全相同 token 序列", "关闭自由生成避免滚雪球", "只对有效位置算 next-token"],
+      "tone": "main",
+      "emph": true
+    },
+    {
+      "title": "3. 二分层定位",
+      "lines": ["32 层最多 5 步锁定首错层", "Embedding→RoPE→Attn", "Norm→MLP→LM Head"],
+      "tone": "good"
+    },
+    {
+      "title": "4. 联合指标判级",
+      "lines": ["相对 L2 / 最大误差 / allclose", "余弦相似度 + Next-Token KL", "Top-1 一致率 + 窄余量核查"],
+      "tone": "contrast"
+    }
+  ]
+}

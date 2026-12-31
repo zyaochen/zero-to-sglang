@@ -1,0 +1,13 @@
+{
+  "type": "bars",
+  "title": "TBO Decode 存在 64–128 tok/GPU 批量拐点，小批量开启反倒倒退 27%",
+  "subtitle": "微批过小时张量核吃不饱且发射开销翻倍；过拐点后双批交替把通信完整藏进计算",
+  "source": "来源：sim_nanoflow_scheduler.py TBO Decode 批量拐点账本",
+  "unit": "% 吞吐变化",
+  "rows": [
+    {"label": "32 tok/GPU（小批倒退 · 应关闭 TBO）", "value": -27.0, "tone": "risk"},
+    {"label": "64 tok/GPU（接近盈亏平衡点）", "value": -4.0, "tone": "contrast"},
+    {"label": "128 tok/GPU（跨过拐点转正）", "value": 11.5, "tone": "main"},
+    {"label": "256 tok/GPU（大批量收益显著）", "value": 25.5, "tone": "good"}
+  ]
+}
